@@ -18,6 +18,11 @@ const {
   loadLastSession,
 } = require('../storage/loopManager');
 const {
+  SCALES: SCALE_INTERVALS,
+  midiForKey,
+  noteNameFromMidi,
+} = require('../data/musicTheory');
+const {
   palette,
   colorize,
   gradient,
@@ -33,7 +38,7 @@ const {
 const TEMPO_STEPS = [60, 72, 84, 96, 108, 120, 132, 144];
 const KEYS = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
 const LOOP_LENGTHS = [4, 8, 16];
-const SCALES = ['major', 'minor', 'blues'];
+const SCALE_OPTIONS = ['major', 'minor', 'blues'];
 const GENRES = ['soft', 'rock', 'bossa'];
 
 const CHANNEL_NAMES = {
@@ -42,6 +47,30 @@ const CHANNEL_NAMES = {
   triangle: 'Ch3',
   noise: 'Ch4',
 };
+
+const HARMONY_CHANNEL_ROLES = {
+  pulse1: 'Lead',
+  pulse2: 'Harmony',
+  triangle: 'Bass',
+  noise: 'Percussion',
+};
+
+const SHARP_TO_FLAT = {
+  'C#': 'Db',
+  'D#': 'Eb',
+  'F#': 'F#',
+  'G#': 'Ab',
+  'A#': 'Bb',
+};
+
+const NOTE_LENGTHS = [
+  { id: 'sixteenth', label: '1/16', description: 'Sixteenth' },
+  { id: 'quarter', label: '1/4', description: 'Quarter' },
+  { id: 'half', label: '1/2', description: 'Half' },
+  { id: 'whole', label: '1', description: 'Whole' },
+];
+
+const QUEUE_HOLD_TIMEOUT = 140;
 
 const FLOW_CHARSETS = {
   pulse1: (value) => {
@@ -72,17 +101,18 @@ const FLOW_CHARSETS = {
 const HARMONY_CHANNEL_ORDER = ['pulse1', 'pulse2', 'triangle', 'noise'];
 const HARMONY_CONTROL_LAYOUT = [
   [
-    { key: 'P', label: 'Add Note' },
-    { key: 'M', label: 'Mute Channel' },
-    { key: '[', label: 'Prev Channel' },
-    { key: ']', label: 'Next Channel' },
+    { key: 'I', label: 'Toggle Queue' },
+    { key: 'P', label: 'Add / Apply' },
+    { key: 'U', label: 'Blank Step' },
+    { key: 'C', label: 'Clear Loop' },
+    { key: 'N', label: 'Note Length' },
+    { key: 'Esc', label: 'Cancel Queue' },
   ],
   [
+    { key: '[ ]', label: 'Channel / Note' },
+    { key: 'M', label: 'Mute Channel' },
     { key: 'H', label: 'Exit H Mode' },
     { key: 'B', label: 'Buffer' },
-    { key: 'Ctrl+S', label: 'Save' },
-    { key: 'Ctrl+L', label: 'Load' },
-    { key: 'Q', label: 'Quit' },
   ],
   [
     { key: 'T', label: 'Tempo' },
@@ -91,6 +121,11 @@ const HARMONY_CONTROL_LAYOUT = [
     { key: 'S', label: 'Scale' },
     { key: 'L', label: 'Loop' },
     { key: 'W', label: 'Swing' },
+  ],
+  [
+    { key: 'Ctrl+S', label: 'Save' },
+    { key: 'Ctrl+L', label: 'Load' },
+    { key: 'Q', label: 'Quit' },
   ],
 ];
 
@@ -187,6 +222,28 @@ class AppInterface {
     this.maxFlowSamples = 400;
     this.lastLevels = null;
     this.harmonyStatus = this.engine.getHarmonyStatus();
+    this.noteQueue = {
+      isActive: false,
+      notes: [],
+      index: 0,
+      queuedNote: null,
+      flashUntil: 0,
+      feedback: null,
+      noteLengthIndex: 1,
+      hold: {
+        active: false,
+        start: 0,
+        last: 0,
+        timer: null,
+      },
+    };
+    this.harmonyStepToColumn = [];
+    this.harmonyColumnToSteps = [];
+    this.lastHarmonyPatternWidth = 0;
+    this.playhead = {
+      step: 0,
+      total: 1,
+    };
     this.returnMode = 'live';
   }
 
@@ -245,6 +302,12 @@ class AppInterface {
       if (payload?.levels) {
         this.recordLevels(payload.levels);
       }
+      if (typeof payload?.step === 'number') {
+        this.playhead.step = Math.max(0, payload.step);
+      }
+      if (typeof payload?.totalSteps === 'number' && payload.totalSteps > 0) {
+        this.playhead.total = payload.totalSteps;
+      }
       this.queueRender();
     });
     this.engine.on('pattern', () => this.queueRender());
@@ -262,7 +325,397 @@ class AppInterface {
         this.paramHighlights[key] = Date.now();
       }
     });
+    if (this.noteQueue.isActive) {
+      const queueSensitive = ['key', 'scale', 'timeSignature', 'loopLength'];
+      const requiresUpdate = queueSensitive.some((key) => this.displayState[key] !== state[key]);
+      if (requiresUpdate) {
+        this.recalculateQueuedNotes();
+      }
+    }
     this.displayState = state;
+  }
+
+  getQueueFeedback() {
+    const feedback = this.noteQueue.feedback;
+    if (!feedback) {
+      return null;
+    }
+    if (feedback.expiresAt && feedback.expiresAt < Date.now()) {
+      this.noteQueue.feedback = null;
+      return null;
+    }
+    return feedback;
+  }
+
+  setQueueFeedback(message, color, duration = 800) {
+    if (!message) {
+      this.noteQueue.feedback = null;
+      return;
+    }
+    this.noteQueue.feedback = {
+      message,
+      color: color || palette.paramValue,
+      expiresAt: Date.now() + duration,
+    };
+    this.queueRender();
+  }
+
+  clearQueueState(options = {}) {
+    const preserveFeedback = Boolean(options.preserveFeedback);
+    const feedback = preserveFeedback ? this.noteQueue.feedback : null;
+    this.noteQueue.isActive = false;
+    this.noteQueue.notes = [];
+    this.noteQueue.index = 0;
+    this.noteQueue.queuedNote = null;
+    this.noteQueue.flashUntil = 0;
+    this.noteQueue.feedback = preserveFeedback ? feedback : null;
+    this.resetQueueHoldState();
+  }
+
+  describeNote(midiValue, normalizedInterval = null) {
+    const raw = noteNameFromMidi(midiValue);
+    const match = raw.match(/^([A-G]#?)(-?\d)$/);
+    if (!match) {
+      return raw;
+    }
+    let pitch = match[1];
+    const octave = match[2];
+    if (normalizedInterval != null && [3, 8, 10].includes(normalizedInterval) && SHARP_TO_FLAT[pitch]) {
+      pitch = SHARP_TO_FLAT[pitch];
+    }
+    return `${pitch}${octave}`;
+  }
+
+  computeAvailableNotes() {
+    const engineState = this.engine.getState();
+    const activeScale = this.harmonyStatus?.isActive ? this.harmonyStatus.scale : engineState.scale;
+    const activeKey = this.harmonyStatus?.isActive ? this.harmonyStatus.key : engineState.key;
+    const scaleName = SCALE_INTERVALS[activeScale] ? activeScale : 'major';
+    const keyName = activeKey || 'C';
+    const intervals = SCALE_INTERVALS[scaleName] || SCALE_INTERVALS.major || [];
+    const notes = [];
+    for (let octave = 3; octave <= 5; octave += 1) {
+      const rootMidi = midiForKey(keyName, octave - 4);
+      intervals.forEach((interval) => {
+        const normalized = ((interval % 12) + 12) % 12;
+        const midiValue = rootMidi + interval;
+        notes.push({
+          name: this.describeNote(midiValue, normalized),
+          value: midiValue,
+          octave,
+          interval: normalized,
+        });
+      });
+    }
+    notes.sort((a, b) => a.value - b.value);
+    return notes;
+  }
+
+  getSelectedHarmonyChannel() {
+    const channelId = this.harmonyStatus?.selectedChannel || 'pulse1';
+    const label = CHANNEL_NAMES[channelId] || channelId;
+    const role = HARMONY_CHANNEL_ROLES[channelId];
+    const descriptor = role ? `${label} (${role})` : label;
+    const channelInfo = this.harmonyStatus?.channels?.find((channel) => channel.id === channelId);
+    return {
+      id: channelId,
+      label: descriptor,
+      info: channelInfo,
+    };
+  }
+
+  getQueueStartingIndex(notes, channelInfo) {
+    if (!notes.length) {
+      return 0;
+    }
+    if (channelInfo?.steps?.length) {
+      for (let index = channelInfo.steps.length - 1; index >= 0; index -= 1) {
+        const step = channelInfo.steps[index];
+        if (!step || step.rest || step.midi == null) {
+          continue;
+        }
+        const exact = notes.findIndex((note) => note.value === step.midi);
+        if (exact !== -1) {
+          return exact;
+        }
+        if (step.interval != null) {
+          const normalized = ((step.interval % 12) + 12) % 12;
+          const byInterval = notes.findIndex((note) => note.interval === normalized);
+          if (byInterval !== -1) {
+            return byInterval;
+          }
+        }
+        let nearestIndex = 0;
+        let nearestDistance = Number.POSITIVE_INFINITY;
+        notes.forEach((note, noteIndex) => {
+          const distance = Math.abs(note.value - step.midi);
+          if (distance < nearestDistance) {
+            nearestDistance = distance;
+            nearestIndex = noteIndex;
+          }
+        });
+        return nearestIndex;
+      }
+    }
+    const state = this.engine.getState();
+    const rootMidi = midiForKey(state.key, 0);
+    const rootIndex = notes.findIndex((note) => note.value === rootMidi);
+    if (rootIndex !== -1) {
+      return rootIndex;
+    }
+    return Math.floor(notes.length / 2);
+  }
+
+  startNoteQueue() {
+    if (!this.harmonyStatus?.isActive) {
+      return;
+    }
+    const channel = this.getSelectedHarmonyChannel();
+    if (channel.id === 'noise') {
+      this.setQueueFeedback('Cannot queue notes on the noise channel', palette.warning, 900);
+      return;
+    }
+    const notes = this.computeAvailableNotes();
+    if (!notes.length) {
+      this.setQueueFeedback('No notes available for this scale/key', palette.warning, 900);
+      return;
+    }
+    const startIndex = clamp(this.getQueueStartingIndex(notes, channel.info), 0, notes.length - 1);
+    this.resetQueueHoldState();
+    this.noteQueue.isActive = true;
+    this.noteQueue.notes = notes;
+    this.noteQueue.index = startIndex;
+    this.noteQueue.queuedNote = notes[startIndex];
+    this.noteQueue.flashUntil = Date.now() + 240;
+    this.noteQueue.feedback = null;
+    this.queueRender();
+  }
+
+  exitNoteQueue(message, color, duration) {
+    if (!this.noteQueue.isActive) {
+      return;
+    }
+    this.clearQueueState();
+    if (message) {
+      this.setQueueFeedback(message, color, duration);
+    }
+  }
+
+  shiftQueuedNote(direction) {
+    if (!this.noteQueue.isActive || !this.noteQueue.notes.length) {
+      return;
+    }
+    const length = this.noteQueue.notes.length;
+    const nextIndex = (this.noteQueue.index + direction + length) % length;
+    this.noteQueue.index = nextIndex;
+    this.noteQueue.queuedNote = this.noteQueue.notes[nextIndex];
+    this.noteQueue.flashUntil = Date.now() + 240;
+    this.queueRender();
+  }
+
+  commitQueuedNote(lengthOverrideId = null) {
+    if (!this.noteQueue.isActive) {
+      this.startNoteQueue();
+      return;
+    }
+    this.resetQueueHoldState();
+    const channel = this.getSelectedHarmonyChannel();
+    if (channel.id === 'noise') {
+      this.clearQueueState();
+      this.setQueueFeedback('Noise channel does not support pitched notes', palette.warning, 1000);
+      return;
+    }
+    const queuedNote = this.noteQueue.queuedNote;
+    if (!queuedNote) {
+      this.setQueueFeedback('Select a note to insert', palette.warning, 900);
+      return;
+    }
+    const steps = this.getEditableStepIndices();
+    const span = lengthOverrideId
+      ? this.getNoteLengthStepsById(lengthOverrideId)
+      : this.getSelectedNoteLengthSteps();
+    let status = null;
+    steps.forEach((stepIndex) => {
+      const result = this.engine.insertHarmonyNote(queuedNote.value, channel.id, stepIndex, span);
+      if (result) {
+        status = result;
+      }
+    });
+    if (status) {
+      this.harmonyStatus = status;
+    }
+    const channelLabel = channel.label || CHANNEL_NAMES[channel.id] || channel.id;
+    this.noteQueue.flashUntil = Date.now() + 260;
+    const lengthInfo = lengthOverrideId
+      ? NOTE_LENGTHS.find((item) => item.id === lengthOverrideId)
+      : this.getSelectedNoteLength();
+    const suffix = lengthInfo ? ` (${lengthInfo.description})` : '';
+    this.setQueueFeedback(`Added ${queuedNote.name} to ${channelLabel}${suffix}`, '#00b894', 1000);
+  }
+
+  cancelNoteQueue() {
+    if (!this.noteQueue.isActive) {
+      return;
+    }
+    this.exitNoteQueue('Note queuing cancelled', '#fdcb6e', 700);
+  }
+
+  recalculateQueuedNotes() {
+    if (!this.noteQueue.isActive) {
+      return;
+    }
+    const notes = this.computeAvailableNotes();
+    if (!notes.length) {
+      this.clearQueueState();
+      this.setQueueFeedback('Queue cleared—no notes match this scale', '#e17055', 1000);
+      return;
+    }
+    const current = this.noteQueue.queuedNote;
+    let nextIndex = 0;
+    if (current) {
+      let matchIndex = notes.findIndex((note) => note.value === current.value);
+      if (matchIndex === -1 && current.interval != null) {
+        matchIndex = notes.findIndex((note) => note.interval === current.interval);
+      }
+      if (matchIndex === -1) {
+        let nearestDistance = Number.POSITIVE_INFINITY;
+        notes.forEach((note, index) => {
+          const distance = Math.abs(note.value - current.value);
+          if (distance < nearestDistance) {
+            nearestDistance = distance;
+            matchIndex = index;
+          }
+        });
+      }
+      nextIndex = clamp(matchIndex, 0, notes.length - 1);
+    }
+    this.noteQueue.notes = notes;
+    this.noteQueue.index = nextIndex;
+    this.noteQueue.queuedNote = notes[nextIndex];
+    this.noteQueue.flashUntil = Date.now() + 200;
+    this.queueRender();
+  }
+
+  ensureQueueHold() {
+    if (!this.noteQueue.hold) {
+      this.noteQueue.hold = {
+        active: false,
+        start: 0,
+        last: 0,
+        timer: null,
+      };
+    }
+  }
+
+  resetQueueHoldState() {
+    this.ensureQueueHold();
+    const hold = this.noteQueue.hold;
+    if (!hold) {
+      return;
+    }
+    if (hold.timer) {
+      clearTimeout(hold.timer);
+      hold.timer = null;
+    }
+    hold.active = false;
+    hold.start = 0;
+    hold.last = 0;
+  }
+
+  handleQueueHoldPress() {
+    this.ensureQueueHold();
+    const hold = this.noteQueue.hold;
+    const now = Date.now();
+    if (!hold.active) {
+      hold.active = true;
+      hold.start = now;
+    }
+    hold.last = now;
+    if (hold.timer) {
+      clearTimeout(hold.timer);
+    }
+    hold.timer = setTimeout(() => this.finalizeQueueHold(), QUEUE_HOLD_TIMEOUT);
+  }
+
+  finalizeQueueHold() {
+    if (!this.noteQueue.isActive) {
+      return;
+    }
+    this.ensureQueueHold();
+    const hold = this.noteQueue.hold;
+    if (hold.timer) {
+      clearTimeout(hold.timer);
+      hold.timer = null;
+    }
+    if (!hold.active) {
+      this.commitQueuedNote();
+      return;
+    }
+    hold.active = false;
+    const duration = Math.max(0, hold.last - hold.start);
+    hold.start = 0;
+    hold.last = 0;
+    const lengthId = this.lengthIdForHold(duration);
+    if (lengthId) {
+      this.commitQueuedNote(lengthId);
+    } else {
+      this.commitQueuedNote();
+    }
+    this.resetQueueHoldState();
+  }
+
+  lengthIdForHold(duration) {
+    if (!Number.isFinite(duration)) {
+      return null;
+    }
+    if (duration < 220) {
+      return 'sixteenth';
+    }
+    if (duration < 480) {
+      return 'quarter';
+    }
+    if (duration < 900) {
+      return 'half';
+    }
+    return 'whole';
+  }
+
+  blankHarmonyStep() {
+    this.resetQueueHoldState();
+    const channel = this.getSelectedHarmonyChannel();
+    const steps = this.getEditableStepIndices();
+    const span = this.getSelectedNoteLengthSteps();
+    let status = null;
+    steps.forEach((stepIndex) => {
+      const result = this.engine.clearHarmonyNote(channel.id, stepIndex, span);
+      if (result) {
+        status = result;
+      }
+    });
+    if (status) {
+      this.harmonyStatus = status;
+      const channelLabel = channel.label || CHANNEL_NAMES[channel.id] || channel.id;
+      this.setQueueFeedback(`Cleared step on ${channelLabel}`, '#fdcb6e', 800);
+    } else {
+      this.setQueueFeedback('Nothing to clear here', palette.warning, 700);
+    }
+    if (this.noteQueue.isActive) {
+      this.noteQueue.flashUntil = Date.now() + 180;
+    }
+    this.queueRender();
+  }
+
+  clearHarmonyLoop() {
+    if (!this.harmonyStatus?.isActive) {
+      return;
+    }
+    this.resetQueueHoldState();
+    const status = this.engine.clearHarmonyAll();
+    if (status) {
+      this.harmonyStatus = status;
+      this.setQueueFeedback('Cleared harmony loop', '#ff7675', 900);
+    }
+    this.queueRender();
   }
 
   recordLevels(levels) {
@@ -418,7 +871,34 @@ class AppInterface {
     const renderRow = (parts) => parts
       .map((part, index) => padAnsi(part, index === segmentCount - 1 ? innerWidth - segmentWidth * (segmentCount - 1) : segmentWidth))
       .join('');
-    return [renderRow(row1), renderRow(row2)];
+    const rows = [renderRow(row1), renderRow(row2)];
+    const queueRow = this.renderHarmonyQueueRow(innerWidth);
+    if (queueRow) {
+      rows.push(queueRow);
+    }
+    return rows;
+  }
+
+  renderHarmonyQueueRow(innerWidth) {
+    if (this.mode !== 'harmony' || !this.noteQueue.isActive) {
+      return null;
+    }
+    const channel = this.getSelectedHarmonyChannel();
+    const channelSegment = colorize('#dddddd', `Channel: ${channel.label}`);
+    const separator = colorize('#a29bfe', '  │  ');
+    const highlightColor = this.noteQueue.flashUntil > Date.now() ? '#ff6b9d' : '#00b894';
+    const noteLabel = this.noteQueue.queuedNote ? this.noteQueue.queuedNote.name : '--';
+    const noteSegment = colorize(highlightColor, `Queued: ${noteLabel}`);
+    const lengthInfo = this.getSelectedNoteLength();
+    const lengthSegment = colorize('#74b9ff', `Length: ${lengthInfo.description}`);
+    const controlsSegment = `${colorize('#ff6b9d', '[P] Add')}  ${colorize('#ffeaa7', '[U] Blank')}  ${colorize('#a29bfe', '[I] Exit')}  ${colorize('#74b9ff', '[N] Cycle')}`;
+    let row = `${channelSegment}${separator}${noteSegment}${separator}${controlsSegment}`;
+    row += `  ${colorize('#74b9ff', '│')}  ${lengthSegment}`;
+    const feedback = this.getQueueFeedback();
+    if (feedback) {
+      row += colorize(feedback.color, `  │  ${feedback.message}`);
+    }
+    return row;
   }
 
   formatParam(label, value, key) {
@@ -455,19 +935,202 @@ class AppInterface {
     const arrowWidth = 2;
     const patternWidth = Math.max(10, innerWidth - labelWidth - arrowWidth);
     const baseGradient = gradient(genreGradient(palette.flowGradient, status.state.genre), patternWidth);
-    return HARMONY_CHANNEL_ORDER.map((channelId) => {
+    const totalSteps = Math.max(1, harmony?.totalSteps || this.playhead.total || 1);
+    this.updateHarmonyStepColumnMap(totalSteps, patternWidth);
+    const activeStep = ((this.playhead.step % totalSteps) + totalSteps) % totalSteps;
+    const columnSteps = this.harmonyColumnToSteps || [];
+    const rows = HARMONY_CHANNEL_ORDER.map((channelId) => {
       const channelLabel = padText(`${CHANNEL_NAMES[channelId]} `, labelWidth);
       const channelInfo = harmony?.channels?.find((channel) => channel.id === channelId) || { steps: [], type: channelId === 'noise' ? 'noise' : 'tone', muted: false };
       const isSelected = Boolean(harmony?.isActive && harmony.selectedChannel === channelId);
       const isMuted = Boolean(channelInfo.muted);
-      const pattern = this.buildHarmonyPattern(channelInfo, patternWidth, baseGradient, harmony?.scale || status.state.scale, isSelected, isMuted);
+      const pattern = this.buildHarmonyPattern(channelInfo, patternWidth, baseGradient, harmony?.scale || status.state.scale, isSelected, isMuted, columnSteps, activeStep);
       const labelColor = isSelected ? palette.paramActive : isMuted ? palette.inactive : palette.subtitle;
       const arrow = isSelected ? colorize('#ff6b9d', isMuted ? ' M' : ' ←') : isMuted ? colorize(palette.inactive, ' M') : '  ';
       return `${colorize(labelColor, channelLabel)}${pattern}${arrow}`;
     });
+    const caretRow = this.buildHarmonyCaretRow(labelWidth, patternWidth, arrowWidth);
+    if (caretRow) {
+      rows.push(caretRow);
+    }
+    return rows;
   }
 
-  buildHarmonyPattern(channelInfo, width, grad, scale, highlight, muted = false) {
+  buildHarmonyCaretRow(labelWidth, patternWidth, arrowWidth) {
+    if (!this.harmonyStatus?.isActive || patternWidth <= 0) {
+      return null;
+    }
+    const totalSteps = Math.max(1, this.harmonyStatus.totalSteps || this.playhead.total || 1);
+    let caretIndex = null;
+    if (this.harmonyStepToColumn && this.harmonyStepToColumn.length === totalSteps) {
+      const normalizedStep = ((this.playhead.step % totalSteps) + totalSteps) % totalSteps;
+      caretIndex = this.harmonyStepToColumn[normalizedStep];
+    }
+    if (caretIndex == null) {
+      caretIndex = this.computeCaretIndex(patternWidth, this.playhead.step, totalSteps);
+    }
+    const caretChars = new Array(patternWidth).fill(' ');
+    if (caretIndex != null && caretIndex >= 0 && caretIndex < patternWidth) {
+      caretChars[caretIndex] = colorize('#ffeaa7', '^');
+    }
+    const caretSegment = caretChars.join('');
+    return `${' '.repeat(labelWidth)}${caretSegment}${' '.repeat(arrowWidth)}`;
+  }
+
+  computeCaretIndex(width, step, totalSteps) {
+    if (width <= 0 || totalSteps <= 0) {
+      return null;
+    }
+    if (totalSteps === 1) {
+      return 0;
+    }
+    const clampedStep = Math.max(0, Math.min(totalSteps - 1, step || 0));
+    if (width === 1) {
+      return 0;
+    }
+    const ratio = clampedStep / Math.max(1, totalSteps - 1);
+    return Math.min(width - 1, Math.max(0, Math.floor(ratio * (width - 1))));
+  }
+
+  parseTimeSignature(text) {
+    if (!text || typeof text !== 'string') {
+      return { numerator: 4, denominator: 4 };
+    }
+    const [num, den] = text.split('/').map((value) => parseInt(value, 10));
+    return {
+      numerator: Number.isFinite(num) && num > 0 ? num : 4,
+      denominator: Number.isFinite(den) && den > 0 ? den : 4,
+    };
+  }
+
+  getHarmonyStepsPerMeasure() {
+    if (!this.harmonyStatus?.isActive) {
+      const state = this.engine.getState();
+      const signature = this.parseTimeSignature(state.timeSignature || '4/4');
+      const numerator = Math.max(1, signature.numerator);
+      return numerator * 4;
+    }
+    const totalSteps = Math.max(1, this.harmonyStatus.totalSteps || this.playhead.total || 1);
+    const loopLength = Math.max(1, this.harmonyStatus.loopLength || this.engine.getState().loopLength || 1);
+    const perMeasure = Math.round(totalSteps / loopLength);
+    return Math.max(1, perMeasure);
+  }
+
+  getSelectedNoteLength() {
+    const index = this.noteQueue.noteLengthIndex ?? 0;
+    return NOTE_LENGTHS[Math.max(0, Math.min(NOTE_LENGTHS.length - 1, index))] || NOTE_LENGTHS[0];
+  }
+
+  getSelectedNoteLengthSteps() {
+    return this.getNoteLengthStepsById(this.getSelectedNoteLength().id);
+  }
+
+  getNoteLengthStepsById(id) {
+    const stepsPerMeasure = this.getHarmonyStepsPerMeasure();
+    const timeSignature = this.parseTimeSignature(this.harmonyStatus?.timeSignature || this.engine.getState().timeSignature || '4/4');
+    const beatsPerMeasure = Math.max(1, timeSignature.numerator);
+    const beatSteps = Math.max(1, Math.round(stepsPerMeasure / beatsPerMeasure));
+    switch (id) {
+      case 'whole':
+        return stepsPerMeasure;
+      case 'half':
+        return Math.max(1, beatSteps * 2);
+      case 'quarter':
+        return beatSteps;
+      case 'sixteenth':
+      default:
+        return Math.max(1, Math.round(beatSteps / 4));
+    }
+  }
+
+  cycleNoteLength(backwards = false) {
+    const total = NOTE_LENGTHS.length;
+    const current = this.noteQueue.noteLengthIndex ?? 0;
+    const next = (current + (backwards ? -1 : 1) + total) % total;
+    this.noteQueue.noteLengthIndex = next;
+    const selected = this.getSelectedNoteLength();
+    this.setQueueFeedback(`Length set to ${selected.description}`, palette.paramValue, 700);
+    this.noteQueue.flashUntil = Date.now() + 200;
+    this.queueRender();
+  }
+
+  updateHarmonyStepColumnMap(totalSteps, width) {
+    this.lastHarmonyPatternWidth = width;
+    if (totalSteps <= 0 || width <= 0) {
+      this.harmonyStepToColumn = [];
+      this.harmonyColumnToSteps = [];
+      return;
+    }
+    const stepToColumn = new Array(totalSteps);
+    const columnToSteps = new Array(width).fill(null).map(() => []);
+    for (let step = 0; step < totalSteps; step += 1) {
+      const column = this.computeCaretIndex(width, step, totalSteps);
+      stepToColumn[step] = column;
+      if (column != null && column >= 0 && column < width) {
+        columnToSteps[column].push(step);
+      }
+    }
+    this.harmonyStepToColumn = stepToColumn;
+    this.harmonyColumnToSteps = columnToSteps;
+  }
+
+  getEditableStepIndices() {
+    if (!this.harmonyStatus?.isActive) {
+      return [];
+    }
+    const totalSteps = Math.max(1, this.harmonyStatus.totalSteps || this.playhead.total || 1);
+    const normalizedStep = ((this.playhead.step % totalSteps) + totalSteps) % totalSteps;
+    if (!this.harmonyStepToColumn || this.harmonyStepToColumn.length !== totalSteps) {
+      return [normalizedStep];
+    }
+    const column = this.harmonyStepToColumn[normalizedStep];
+    if (column == null) {
+      return [normalizedStep];
+    }
+    const candidateColumns = new Set();
+    candidateColumns.add(column);
+    if (column > 0) {
+      candidateColumns.add(column - 1);
+    }
+    if (column < this.harmonyColumnToSteps.length - 1) {
+      candidateColumns.add(column + 1);
+    }
+    const steps = [];
+    candidateColumns.forEach((col) => {
+      const group = this.harmonyColumnToSteps?.[col];
+      if (group && group.length) {
+        group.forEach((step) => {
+          if (!steps.includes(step)) {
+            steps.push(step);
+          }
+        });
+      }
+    });
+    if (!steps.length) {
+      steps.push(normalizedStep);
+    }
+    const columnMap = new Map();
+    steps.forEach((step) => {
+      const columnIndex = this.harmonyStepToColumn?.[step];
+      if (columnIndex == null) {
+        if (!columnMap.has('fallback') || step < columnMap.get('fallback')) {
+          columnMap.set('fallback', step);
+        }
+        return;
+      }
+      if (!columnMap.has(columnIndex) || step < columnMap.get(columnIndex)) {
+        columnMap.set(columnIndex, step);
+      }
+    });
+    const targets = Array.from(columnMap.values());
+    if (!targets.length) {
+      targets.push(normalizedStep);
+    }
+    targets.sort((a, b) => a - b);
+    return targets;
+  }
+
+  buildHarmonyPattern(channelInfo, width, grad, scale, highlight, muted = false, columnSteps = [], activeStep = null) {
     const steps = channelInfo.steps || [];
     if (!steps.length) {
       return ' '.repeat(width);
@@ -475,7 +1138,10 @@ class AppInterface {
     const total = steps.length;
     const chars = [];
     for (let index = 0; index < width; index += 1) {
-      const stepIndex = Math.min(total - 1, Math.floor((index / Math.max(1, width - 1)) * (total - 1)));
+      const mappedSteps = Array.isArray(columnSteps[index]) && columnSteps[index].length
+        ? columnSteps[index]
+        : [Math.min(total - 1, Math.floor((index / Math.max(1, width - 1)) * (total - 1)))];
+      const stepIndex = mappedSteps[0] != null ? Math.min(total - 1, Math.max(0, mappedSteps[0])) : 0;
       const step = steps[stepIndex];
       let char;
       if (channelInfo.type === 'noise') {
@@ -497,7 +1163,14 @@ class AppInterface {
           char = HARMONY_SYMBOLS[role] || HARMONY_SYMBOLS.other;
         }
       }
-      const baseColor = highlight ? blend(grad[index], palette.paramActive, 0.4) : grad[index];
+      let baseColor = highlight ? blend(grad[index], palette.paramActive, 0.4) : grad[index];
+      const isActive = activeStep != null && mappedSteps.includes(activeStep);
+      if (isActive) {
+        baseColor = blend(baseColor, palette.keyHighlight, 0.55);
+        if (char !== ' ') {
+          char = '▲';
+        }
+      }
       const color = muted ? blend(baseColor, palette.inactive, 0.55) : baseColor;
       chars.push(colorize(color, char));
     }
@@ -552,9 +1225,16 @@ class AppInterface {
     const timestamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
     const session = colorize(palette.muted, `Session: ${timestamp}`);
     const buffer = colorize(palette.recording, `Buffer: ${bufferDuration}`);
-    const message = this.bufferMessage ? colorize(palette.paramChanged, this.bufferMessage) : '';
+    const queueFeedback = this.noteQueue.isActive ? null : this.getQueueFeedback();
+    const messages = [];
+    if (this.bufferMessage) {
+      messages.push(colorize(palette.paramChanged, this.bufferMessage));
+    }
+    if (queueFeedback) {
+      messages.push(colorize(queueFeedback.color, queueFeedback.message));
+    }
     const firstLine = padAnsi(`${buffer}    ${session}`, innerWidth);
-    const secondLine = padAnsi(message, innerWidth);
+    const secondLine = padAnsi(messages.join('    '), innerWidth);
     const harmonyInfo = this.mode === 'harmony' && this.harmonyStatus?.isActive
       ? (() => {
         const selected = CHANNEL_NAMES[this.harmonyStatus.selectedChannel] || this.harmonyStatus.selectedChannel || 'Ch1';
@@ -745,7 +1425,7 @@ class AppInterface {
         this.engine.setState({ key: this.cycle(KEYS, state.key, key.shift) });
         break;
       case 's':
-        this.engine.setState({ scale: this.cycle(SCALES, state.scale, key.shift) });
+        this.engine.setState({ scale: this.cycle(SCALE_OPTIONS, state.scale, key.shift) });
         break;
       case 'l':
         this.engine.setState({ loopLength: parseInt(this.cycle(LOOP_LENGTHS, state.loopLength, key.shift), 10) });
@@ -790,13 +1470,49 @@ class AppInterface {
     const isNextChannel = target === ']' || target === 'right bracket' || sequence === ']' || sequence === '}' || target === 'oem_6';
     switch (target) {
       case 'p':
-        this.addHarmonyNote();
+        if (this.noteQueue.isActive) {
+          this.handleQueueHoldPress();
+        } else {
+          this.addHarmonyNote();
+        }
+        break;
+      case 'i':
+        if (this.noteQueue.isActive) {
+          this.exitNoteQueue();
+        } else {
+          this.startNoteQueue();
+        }
+        break;
+      case 'esc':
+      case 'escape':
+        if (this.noteQueue.isActive) {
+          this.cancelNoteQueue();
+        }
+        break;
+      case 'u':
+        this.blankHarmonyStep();
+        break;
+      case 'c':
+        this.clearHarmonyLoop();
+        break;
+      case 'n':
+        if (this.noteQueue.isActive) {
+          this.cycleNoteLength(Boolean(key.shift));
+        }
         break;
       case '[':
-        this.selectHarmonyChannel('prev');
+        if (this.noteQueue.isActive) {
+          this.shiftQueuedNote(-1);
+        } else {
+          this.selectHarmonyChannel('prev');
+        }
         break;
       case ']':
-        this.selectHarmonyChannel('next');
+        if (this.noteQueue.isActive) {
+          this.shiftQueuedNote(1);
+        } else {
+          this.selectHarmonyChannel('next');
+        }
         break;
       case 'm':
         this.toggleHarmonyMute();
@@ -814,7 +1530,7 @@ class AppInterface {
         this.engine.setState({ key: this.cycle(KEYS, state.key, key.shift) });
         break;
       case 's':
-        this.engine.setState({ scale: this.cycle(SCALES, state.scale, key.shift) });
+        this.engine.setState({ scale: this.cycle(SCALE_OPTIONS, state.scale, key.shift) });
         break;
       case 'l':
         this.engine.setState({ loopLength: parseInt(this.cycle(LOOP_LENGTHS, state.loopLength, key.shift), 10) });
@@ -836,9 +1552,17 @@ class AppInterface {
         break;
       default:
         if (isPrevChannel) {
-          this.selectHarmonyChannel('prev');
+          if (this.noteQueue.isActive) {
+            this.shiftQueuedNote(-1);
+          } else {
+            this.selectHarmonyChannel('prev');
+          }
         } else if (isNextChannel) {
-          this.selectHarmonyChannel('next');
+          if (this.noteQueue.isActive) {
+            this.shiftQueuedNote(1);
+          } else {
+            this.selectHarmonyChannel('next');
+          }
         }
         break;
     }
@@ -847,11 +1571,13 @@ class AppInterface {
   enterHarmonyMode() {
     if (this.engine.isHarmonyModeActive()) {
       this.mode = 'harmony';
+      this.clearQueueState();
       this.queueRender();
       return;
     }
     const status = this.engine.enterHarmonyMode();
     this.harmonyStatus = status;
+    this.clearQueueState();
     this.mode = 'harmony';
     this.queueRender();
   }
@@ -859,6 +1585,7 @@ class AppInterface {
   exitHarmonyMode() {
     this.engine.exitHarmonyMode();
     this.harmonyStatus = this.engine.getHarmonyStatus();
+    this.clearQueueState();
     this.mode = 'live';
     this.queueRender();
   }
@@ -891,6 +1618,7 @@ class AppInterface {
     this.returnMode = this.mode;
     this.mode = 'buffer';
     this.bufferSelection = 0;
+    this.clearQueueState();
     this.queueRender();
   }
 

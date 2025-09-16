@@ -906,6 +906,157 @@ class ChiptuneEngine extends EventEmitter {
     return this.getHarmonyStatus();
   }
 
+  insertHarmonyNote(midiValue, channelId, stepIndex, length = 1) {
+    const builder = this.harmonyBuilder;
+    if (!builder?.isActive) {
+      return this.getHarmonyStatus();
+    }
+    const channel = channelId || builder.selectedChannel;
+    const channelState = builder.channels?.[channel];
+    if (!channelState || channelState.type === 'noise') {
+      return this.getHarmonyStatus();
+    }
+    const targetMidi = typeof midiValue === 'number' ? midiValue : Number(midiValue?.value);
+    if (!Number.isFinite(targetMidi)) {
+      return this.getHarmonyStatus();
+    }
+    const stepsLength = channelState.steps.length;
+    if (!stepsLength) {
+      return this.getHarmonyStatus();
+    }
+    const normalizedIndex = Number.isFinite(stepIndex)
+      ? ((Math.floor(stepIndex) % stepsLength) + stepsLength) % stepsLength
+      : (this.currentPlayback ? this.currentPlayback.stepIndex % stepsLength : 0);
+    const interval = Math.round(targetMidi - channelState.baseMidi);
+    const normalized = normalizeInterval(interval);
+    const matchesScale = scaleIntervals(builder.scale).some((value) => normalizeInterval(value) === normalized);
+    if (!matchesScale) {
+      return this.getHarmonyStatus();
+    }
+    const span = Math.max(1, Math.floor(length));
+    for (let offset = 0; offset < span; offset += 1) {
+      const position = (normalizedIndex + offset) % stepsLength;
+      this.applyHarmonyInterval(channelState, position, interval);
+    }
+    builder.stats.totalNotesAdded += 1;
+    builder.stats.lastModified = Date.now();
+    this.syncHarmonyPlayback();
+    this.emit('harmony', this.getHarmonyStatus());
+    return this.getHarmonyStatus();
+  }
+
+  clearHarmonyNote(channelId, stepIndex, length = 1) {
+    const builder = this.harmonyBuilder;
+    if (!builder?.isActive) {
+      return this.getHarmonyStatus();
+    }
+    const channel = channelId || builder.selectedChannel;
+    const channelState = builder.channels?.[channel];
+    if (!channelState) {
+      return this.getHarmonyStatus();
+    }
+    const steps = channelState.steps || [];
+    if (!steps.length) {
+      return this.getHarmonyStatus();
+    }
+    const stepsLength = steps.length;
+    const normalizedIndex = Number.isFinite(stepIndex)
+      ? ((Math.floor(stepIndex) % stepsLength) + stepsLength) % stepsLength
+      : (this.currentPlayback ? this.currentPlayback.stepIndex % stepsLength : 0);
+    const span = Math.max(1, Math.floor(length));
+    for (let offset = 0; offset < span; offset += 1) {
+      const index = (normalizedIndex + offset) % stepsLength;
+      const step = steps[index];
+      if (!step) {
+        continue;
+      }
+      if (channel === 'noise' || channelState.type === 'noise') {
+        step.active = false;
+        step.amplitude = HARMONY_NOISE_BASE.amplitude;
+        step.period = HARMONY_NOISE_BASE.period;
+        if (channelState.addedSteps) {
+          channelState.addedSteps.delete(index);
+        }
+        channelState.recent.push(false);
+      } else {
+        step.rest = true;
+        step.midi = null;
+        step.velocity = 0;
+        step.interval = 0;
+        step.dutyCycle = step.dutyCycle ?? 0.5;
+        if (channelState.addedSteps) {
+          channelState.addedSteps.delete(index);
+        }
+        channelState.lastInterval = null;
+        channelState.repeatCount = 0;
+        channelState.recent.push(null);
+      }
+    }
+    while (channelState.recent.length > HARMONY_RULES.recentNotesWindow) {
+      channelState.recent.shift();
+    }
+    builder.stats.lastModified = Date.now();
+    this.syncHarmonyPlayback();
+    this.emit('harmony', this.getHarmonyStatus());
+    return this.getHarmonyStatus();
+  }
+
+  clearHarmonyChannel(channelId) {
+    const builder = this.harmonyBuilder;
+    if (!builder?.isActive) {
+      return this.getHarmonyStatus();
+    }
+    const channel = channelId || builder.selectedChannel;
+    const channelState = builder.channels?.[channel];
+    if (!channelState) {
+      return this.getHarmonyStatus();
+    }
+    const steps = channelState.steps || [];
+    if (!steps.length) {
+      return this.getHarmonyStatus();
+    }
+    steps.forEach((step, index) => {
+      if (!step) {
+        return;
+      }
+      if (channel === 'noise' || channelState.type === 'noise') {
+        step.active = false;
+        step.amplitude = HARMONY_NOISE_BASE.amplitude;
+        step.period = HARMONY_NOISE_BASE.period;
+      } else {
+        step.rest = true;
+        step.midi = null;
+        step.velocity = 0;
+        step.interval = 0;
+      }
+      if (channelState.addedSteps) {
+        channelState.addedSteps.delete(index);
+      }
+    });
+    channelState.recent = [];
+    channelState.lastInterval = null;
+    channelState.repeatCount = 0;
+    builder.stats.lastModified = Date.now();
+    this.syncHarmonyPlayback();
+    this.emit('harmony', this.getHarmonyStatus());
+    return this.getHarmonyStatus();
+  }
+
+  clearHarmonyAll() {
+    const builder = this.harmonyBuilder;
+    if (!builder?.isActive) {
+      return this.getHarmonyStatus();
+    }
+    HARMONY_CHANNELS.forEach((channelId) => {
+      this.clearHarmonyChannel(channelId);
+    });
+    builder.stats.totalNotesAdded = 0;
+    builder.stats.lastModified = Date.now();
+    this.syncHarmonyPlayback();
+    this.emit('harmony', this.getHarmonyStatus());
+    return this.getHarmonyStatus();
+  }
+
   getHarmonyStatus() {
     const builder = this.harmonyBuilder;
     if (!builder || !builder.isActive) {
