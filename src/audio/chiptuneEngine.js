@@ -23,7 +23,7 @@ const BIT_DEPTH = 16;
 const MAX_BUFFER_SECONDS = 60 * 10;
 const LOOP_BUFFER_HISTORY = 24;
 const TRANSITION_FADE_SECONDS = 0.15;
-const FADE_SAMPLES = Math.max(1, Math.floor(SAMPLE_RATE * TRANSITION_FADE_SECONDS));
+const TRANSITION_SAMPLES = Math.max(1, Math.floor(SAMPLE_RATE * TRANSITION_FADE_SECONDS));
 
 const DEFAULT_STATE = {
   tempo: 120,
@@ -350,6 +350,9 @@ class ChiptuneReadable extends Readable {
       chunk.writeInt16LE(sample, i * 2);
       this.engine.recordSample(sample);
       if (this.loopCaptureReady) {
+        if (this.loopBuffer.length !== this.engine.samplesPerLoop) {
+          this.loopBuffer = new Int16Array(this.engine.samplesPerLoop);
+        }
         this.loopBuffer[this.loopSampleIndex] = sample;
         this.loopSampleIndex += 1;
         if (this.loopSampleIndex >= this.loopBuffer.length) {
@@ -363,6 +366,9 @@ class ChiptuneReadable extends Readable {
   }
 
   captureLoop() {
+    if (this.loopBuffer.length !== this.engine.samplesPerLoop) {
+      this.loopBuffer = new Int16Array(this.engine.samplesPerLoop);
+    }
     this.loopCaptureReady = true;
     this.loopSampleIndex = 0;
   }
@@ -372,6 +378,7 @@ class ChiptuneEngine extends EventEmitter {
   constructor(initialState = {}) {
     super();
     this.state = { ...DEFAULT_STATE, ...initialState };
+    this.targetState = { ...this.state };
     this.pattern = null;
     this.seeds = null;
     this.stepIndex = 0;
@@ -386,47 +393,143 @@ class ChiptuneEngine extends EventEmitter {
     this.readable = null;
     this.speaker = null;
     this.stepSamplesTarget = this.samplesPerStep;
-    this.ensurePattern();
+    this.currentPlayback = null;
+    this.pendingPlayback = null;
+    this.transition = null;
+    this.ensurePattern(true);
   }
 
-  computeSamplesPerStep() {
-    const { tempo } = this.state;
+  computeSamplesPerStep(state = this.state) {
+    const { tempo } = state;
     const secondsPerBeat = 60 / tempo;
     return Math.round((this.sampleRate * secondsPerBeat) / 4);
   }
 
-  ensurePattern() {
-    const generator = new PatternGenerator(this.state, this.seeds || {});
+  ensurePattern(initial = false) {
+    const playback = this.createPlayback(this.state, this.seeds || {});
+    this.applyPlayback(playback, { initial });
+  }
+
+  createPlayback(state, seeds = {}) {
+    const generator = new PatternGenerator(state, seeds);
     const data = generator.generate();
-    this.pattern = data;
-    this.seeds = data.seeds;
-    this.samplesPerStep = this.computeSamplesPerStep();
-    this.samplesPerLoop = this.samplesPerStep * data.totalSteps;
-    this.stepIndex = 0;
-    this.samplesIntoStep = 0;
-    this.pulse1 = new PulsePlayback(data.pulse1, this.sampleRate);
-    this.pulse2 = new PulsePlayback(data.pulse2, this.sampleRate);
-    this.triangle = new TrianglePlayback(data.triangle, this.sampleRate);
-    this.noise = new NoisePlayback(data.noise);
-    this.setStep(0);
+    const playback = {
+      state: { ...state },
+      seeds: data.seeds,
+      pattern: data,
+      stepIndex: 0,
+      samplesIntoStep: 0,
+      samplesPerStep: this.computeSamplesPerStep(state),
+      stepSamplesTarget: 0,
+      pulse1: new PulsePlayback(data.pulse1, this.sampleRate),
+      pulse2: new PulsePlayback(data.pulse2, this.sampleRate),
+      triangle: new TrianglePlayback(data.triangle, this.sampleRate),
+      noise: new NoisePlayback(data.noise),
+    };
+    this.setPlaybackStep(playback, 0, false);
+    return playback;
+  }
+
+  applyPlayback(playback, { initial = false } = {}) {
+    this.currentPlayback = playback;
+    this.pendingPlayback = null;
+    this.transition = null;
+    this.state = { ...playback.state };
+    this.targetState = { ...playback.state };
+    this.pattern = playback.pattern;
+    this.seeds = playback.seeds;
+    this.stepIndex = playback.stepIndex;
+    this.samplesIntoStep = playback.samplesIntoStep;
+    this.samplesPerStep = playback.samplesPerStep;
+    this.samplesPerLoop = playback.samplesPerStep * playback.pattern.totalSteps;
+    this.pulse1 = playback.pulse1;
+    this.pulse2 = playback.pulse2;
+    this.triangle = playback.triangle;
+    this.noise = playback.noise;
+    this.stepSamplesTarget = playback.stepSamplesTarget;
+    if (!initial) {
+      this.emit('pattern', {
+        state: this.state,
+        seeds: this.seeds,
+        pattern: this.pattern,
+      });
+      this.emit('state', this.getState());
+    }
+  }
+
+  setPlaybackStep(playback, step, emit = true) {
+    if (!playback) {
+      return;
+    }
+    playback.stepIndex = step % playback.pattern.totalSteps;
+    playback.pulse1.setStep(playback.stepIndex);
+    playback.pulse2.setStep(playback.stepIndex);
+    playback.triangle.setStep(playback.stepIndex);
+    playback.noise.setStep(playback.stepIndex);
+    playback.stepSamplesTarget = this.computeStepLength(playback);
+    if (emit && playback === this.currentPlayback) {
+      this.stepIndex = playback.stepIndex;
+      this.stepSamplesTarget = playback.stepSamplesTarget;
+      this.emit('step', {
+        step: playback.stepIndex,
+        totalSteps: playback.pattern.totalSteps,
+      });
+    }
+  }
+
+  samplePlayback(playback) {
+    if (!playback) {
+      return { sample: 0, wrapped: false };
+    }
+    const p1 = playback.pulse1.sample();
+    const p2 = playback.pulse2.sample();
+    const tri = playback.triangle.sample();
+    const noise = playback.noise.sample();
+    const mixed = clamp(p1 + p2 + tri * 0.8 + noise * 0.5, -1, 1);
+    playback.samplesIntoStep += 1;
+    let wrapped = false;
+    if (playback.samplesIntoStep >= playback.stepSamplesTarget) {
+      playback.samplesIntoStep = 0;
+      const nextStep = playback.stepIndex + 1;
+      if (nextStep % playback.pattern.totalSteps === 0) {
+        wrapped = true;
+      }
+      this.setPlaybackStep(playback, nextStep, playback === this.currentPlayback);
+    }
+    if (playback === this.currentPlayback) {
+      this.samplesIntoStep = playback.samplesIntoStep;
+    }
+    return { sample: mixed, wrapped };
+  }
+
+  finishTransition() {
+    if (!this.pendingPlayback) {
+      this.transition = null;
+      return;
+    }
+    const nextPlayback = this.pendingPlayback;
+    this.pendingPlayback = null;
+    this.transition = null;
+    this.currentPlayback = nextPlayback;
+    this.state = { ...nextPlayback.state };
+    this.targetState = { ...nextPlayback.state };
+    this.pattern = nextPlayback.pattern;
+    this.seeds = nextPlayback.seeds;
+    this.stepIndex = nextPlayback.stepIndex;
+    this.samplesIntoStep = nextPlayback.samplesIntoStep;
+    this.samplesPerStep = nextPlayback.samplesPerStep;
+    this.samplesPerLoop = nextPlayback.samplesPerStep * nextPlayback.pattern.totalSteps;
+    this.pulse1 = nextPlayback.pulse1;
+    this.pulse2 = nextPlayback.pulse2;
+    this.triangle = nextPlayback.triangle;
+    this.noise = nextPlayback.noise;
+    this.stepSamplesTarget = nextPlayback.stepSamplesTarget;
     this.emit('pattern', {
       state: this.state,
       seeds: this.seeds,
-      pattern: data,
+      pattern: this.pattern,
     });
-  }
-
-  setStep(step) {
-    this.stepIndex = step % this.pattern.totalSteps;
-    this.pulse1.setStep(this.stepIndex);
-    this.pulse2.setStep(this.stepIndex);
-    this.triangle.setStep(this.stepIndex);
-    this.noise.setStep(this.stepIndex);
-    this.stepSamplesTarget = this.computeStepLength(this.stepIndex);
-    this.emit('step', {
-      step: this.stepIndex,
-      totalSteps: this.pattern.totalSteps,
-    });
+    this.emit('state', this.getState());
   }
 
   start() {
@@ -468,19 +571,20 @@ class ChiptuneEngine extends EventEmitter {
   }
 
   nextSample() {
-    const p1 = this.pulse1.sample();
-    const p2 = this.pulse2.sample();
-    const tri = this.triangle.sample();
-    const noise = this.noise.sample();
-    const mixed = clamp(p1 + p2 + tri * 0.8 + noise * 0.5, -1, 1);
-    const sample = mixed * 32767;
-    this.samplesIntoStep += 1;
-    if (this.samplesIntoStep >= this.stepSamplesTarget) {
-      this.samplesIntoStep = 0;
-      this.setStep(this.stepIndex + 1);
-      if (this.stepIndex === 0 && this.readable) {
-        this.readable.captureLoop();
+    const current = this.samplePlayback(this.currentPlayback);
+    let blended = current.sample;
+    if (this.transition && this.pendingPlayback) {
+      const next = this.samplePlayback(this.pendingPlayback);
+      const ratio = this.transition.remaining / this.transition.total;
+      blended = current.sample * ratio + next.sample * (1 - ratio);
+      this.transition.remaining -= 1;
+      if (this.transition.remaining <= 0) {
+        this.finishTransition();
       }
+    }
+    const sample = clamp(blended, -1, 1) * 32767;
+    if (current.wrapped && this.readable) {
+      this.readable.captureLoop();
     }
     return Math.round(sample);
   }
@@ -491,11 +595,13 @@ class ChiptuneEngine extends EventEmitter {
 
   commitLoopBuffer(buffer) {
     const samples = new Int16Array(buffer);
+    const playbackState = this.currentPlayback ? this.currentPlayback.state : this.state;
+    const playbackSeeds = this.currentPlayback ? this.currentPlayback.seeds : this.seeds;
     const entry = {
       id: `${Date.now()}-${this.loopHistory.length}`,
       createdAt: new Date().toISOString(),
-      state: { ...this.state },
-      seeds: { ...this.seeds },
+      state: { ...playbackState },
+      seeds: { ...playbackSeeds },
       samples,
       sampleRate: this.sampleRate,
       duration: samples.length / this.sampleRate,
@@ -521,43 +627,71 @@ class ChiptuneEngine extends EventEmitter {
     });
   }
 
-  setState(updates) {
-    this.state = { ...this.state, ...updates };
-    this.ensurePattern();
-    this.emit('state', this.state);
+  setState(updates = {}, options = {}) {
+    const immediate = Boolean(options.immediate);
+    const previousTarget = this.targetState || this.state;
+    const newState = { ...previousTarget, ...updates };
+    const noChange = Object.keys(updates).length === 0 || Object.keys(updates).every((key) => previousTarget[key] === newState[key]);
+    const previousSeeds = this.currentPlayback ? this.currentPlayback.seeds : null;
+    const seedSource = options.seeds || this.seeds || {};
+    const seedsChanged = Boolean(options.seeds) || (previousSeeds && seedSource && seedSource !== previousSeeds);
+    if (noChange && !options.force && !seedsChanged) {
+      return;
+    }
+    this.targetState = newState;
+    if (immediate || !this.currentPlayback) {
+      const playback = this.createPlayback(newState, seedSource);
+      this.applyPlayback(playback, { initial: false });
+      return;
+    }
+    this.pendingPlayback = this.createPlayback(newState, seedSource);
+    this.transition = {
+      remaining: TRANSITION_SAMPLES,
+      total: TRANSITION_SAMPLES,
+    };
+    this.emit('pattern', {
+      state: this.pendingPlayback.state,
+      seeds: this.pendingPlayback.seeds,
+      pattern: this.pendingPlayback.pattern,
+    });
+    this.emit('state', this.getState());
   }
 
   getState() {
-    return { ...this.state };
+    return { ...this.targetState };
   }
 
   getStatus() {
     return {
       state: this.getState(),
+      currentState: { ...this.state },
       seeds: this.seeds,
       loopHistory: this.loopHistory,
       sampleRate: this.sampleRate,
     };
   }
 
-  computeStepLength(stepIndex) {
-    const base = this.samplesPerStep;
-    if (!this.state.swing) {
+  computeStepLength(playback) {
+    const base = playback ? playback.samplesPerStep : this.samplesPerStep;
+    if (!playback || !playback.state.swing) {
       return base;
     }
-    const modifier = stepIndex % 2 === 0 ? 1.3 : 0.7;
+    const genreSwing = shapeFromGenre(playback.state.genre).swing || 0;
+    const intensity = clamp(genreSwing, 0, 0.75);
+    const modifier = playback.stepIndex % 2 === 0 ? 1 + intensity : 1 - intensity;
     return Math.max(1, Math.round(base * modifier));
   }
 
   currentLoopSnapshot(name) {
-    const state = this.getState();
+    const playback = this.currentPlayback;
+    const state = playback ? playback.state : this.getState();
     const generatedName = `${state.genre}_${state.tempo}bpm_${state.key}`;
     return {
       name,
       generatedName,
       state,
-      seeds: this.seeds,
-      patterns: this.pattern,
+      seeds: playback ? playback.seeds : this.seeds,
+      patterns: playback ? playback.pattern : this.pattern,
     };
   }
 }

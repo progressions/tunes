@@ -43,9 +43,12 @@ class AppInterface {
     this.needsRender = true;
     this.previewing = false;
     this.previewTimeout = null;
+    this.previewState = null;
     this.statusTimer = null;
     this.lastRender = 0;
     this.currentLoopName = 'live';
+    this.restorePrompt = null;
+    this.engineStarted = false;
   }
 
   async start() {
@@ -53,19 +56,22 @@ class AppInterface {
     this.bindEngineEvents();
     const restore = loadLastSession();
     if (restore && restore.state) {
-      this.engine.seeds = restore.seeds;
-      this.engine.setState(restore.state);
+      this.mode = 'restore';
+      this.restorePrompt = restore;
+    } else {
+      this.beginLiveMode();
     }
-    this.engine.start();
     this.renderLoop();
   }
 
   stop() {
     clearInterval(this.statusTimer);
+    this.stopPreview();
     this.engine.stop();
     saveLastSession({
       state: this.engine.getState(),
       seeds: this.engine.seeds,
+      loopName: this.currentLoopName,
     });
     if (process.stdin.isTTY) {
       process.stdin.setRawMode(false);
@@ -112,6 +118,17 @@ class AppInterface {
     }, 100);
   }
 
+  beginLiveMode() {
+    if (!this.engineStarted) {
+      this.engine.start();
+      this.engineStarted = true;
+    }
+    if (this.mode !== 'live') {
+      this.mode = 'live';
+      this.queueRender();
+    }
+  }
+
   render() {
     const state = this.engine.getStatus();
     const now = Date.now();
@@ -122,12 +139,14 @@ class AppInterface {
     process.stdout.write('\u001b[2J\u001b[0f');
     if (this.mode === 'live') {
       this.renderLive(state);
-    } else if (this.mode === 'buffer') {
+    } else if (this.mode === 'buffer' || this.mode === 'buffer-preview') {
       this.renderBuffer(state);
     } else if (this.mode === 'save') {
       this.renderSaveDialog(state);
     } else if (this.mode === 'load') {
       this.renderLoadDialog(state);
+    } else if (this.mode === 'restore') {
+      this.renderRestorePrompt();
     }
   }
 
@@ -180,6 +199,9 @@ class AppInterface {
     if (loops.length === 0) {
       process.stdout.write('No loops captured yet. Return to live mode to generate music.\n');
     }
+    if (this.mode === 'buffer-preview') {
+      process.stdout.write('Preview: [Space] Stop [Enter] Load [Esc] Cancel\n');
+    }
     if (this.bufferMessage) {
       process.stdout.write(`${this.bufferMessage}\n`);
     }
@@ -198,6 +220,24 @@ class AppInterface {
     process.stdout.write('└────────────────────────────────────────────────────────────────────────────┘\n');
   }
 
+  renderRestorePrompt() {
+    process.stdout.write('┌─ RESTORE LAST SESSION ────────────────────────────────────────────────────┐\n');
+    if (this.restorePrompt) {
+      const info = this.restorePrompt.state || {};
+      process.stdout.write((`│ Genre: ${info.genre || 'unknown'} | Key: ${info.key || 'C'} ${info.scale || 'major'} | ${info.timeSignature || '4/4'}`).padEnd(78, ' ') + '│\n');
+      process.stdout.write((`│ Tempo: ${info.tempo || 120} BPM | Loop: ${info.loopLength || 8} bars | Swing: ${info.swing ? 'ON' : 'OFF'}`).padEnd(78, ' ') + '│\n');
+      const loopLabel = this.restorePrompt.loopName || 'last_session';
+      process.stdout.write((`│ Last Loop: ${loopLabel}`).padEnd(78, ' ') + '│\n');
+    } else {
+      process.stdout.write('│ No previous session data available.'.padEnd(78, ' ') + '│\n');
+      process.stdout.write('│'.padEnd(78, ' ') + '│\n');
+    }
+    process.stdout.write('├────────────────────────────────────────────────────────────────────────────┤\n');
+    process.stdout.write('│ Restore last session?                                                     │\n');
+    process.stdout.write('│ [Y] Yes restore  [N] Start fresh  [Esc] Start fresh                      │\n');
+    process.stdout.write('└────────────────────────────────────────────────────────────────────────────┘\n');
+  }
+
   renderLoadDialog() {
     const loops = this.loopList;
     process.stdout.write('┌─ LOAD SAVED LOOP ─────────────────────────────────────────────────────────┐\n');
@@ -210,7 +250,16 @@ class AppInterface {
       process.stdout.write('│  No saved loops found.'.padEnd(78, ' ') + '│\n');
     }
     process.stdout.write('└────────────────────────────────────────────────────────────────────────────┘\n');
-    process.stdout.write('[Enter] Load [D] Delete [N] Rename [Esc] Cancel\n');
+    if (this.loadDialog?.confirmDelete && loops[this.loadDialog.index]) {
+      const target = loops[this.loadDialog.index];
+      process.stdout.write(`Delete ${target.name || target.file}? [Y]es/[N]o\n`);
+    } else if (this.loadDialog?.rename) {
+      const renameText = this.loadDialog.rename.name;
+      process.stdout.write(`Rename to: [${renameText}]\n`);
+      process.stdout.write('[Enter] Confirm [Esc] Cancel\n');
+    } else {
+      process.stdout.write('[Enter] Load [D] Delete [N] Rename [Esc] Cancel\n');
+    }
   }
 
   handleKey(key, str) {
@@ -219,11 +268,19 @@ class AppInterface {
       return;
     }
     if (this.mode === 'load') {
-      this.handleLoadInput(key);
+      this.handleLoadInput(key, str);
+      return;
+    }
+    if (this.mode === 'buffer-preview') {
+      this.handlePreviewInput(key);
       return;
     }
     if (this.mode === 'buffer') {
       this.handleBufferInput(key);
+      return;
+    }
+    if (this.mode === 'restore') {
+      this.handleRestoreInput(key);
       return;
     }
     this.handleLiveInput(key);
@@ -297,8 +354,7 @@ class AppInterface {
     } else if (key.name === 'return') {
       const selected = loops[this.bufferSelection];
       if (selected) {
-        this.engine.seeds = selected.seeds;
-        this.engine.setState(selected.state);
+        this.engine.setState(selected.state, { seeds: selected.seeds, force: true });
         this.bufferMessage = `Loaded loop from buffer (${selected.state.genre})`;
         this.currentLoopName = `${selected.state.genre}_${Math.round(selected.duration)}s`;
         this.mode = 'live';
@@ -331,23 +387,43 @@ class AppInterface {
     if (!loop) {
       return;
     }
-    const buffer = Buffer.alloc(loop.samples.length * 2);
-    loop.samples.forEach((sample, index) => {
-      buffer.writeInt16LE(sample, index * 2);
-    });
-    if (Speaker) {
-      const previewSpeaker = new Speaker({ channels: 1, bitDepth: 16, sampleRate: loop.sampleRate });
-      previewSpeaker.on('close', () => {
-        this.bufferMessage = 'Preview finished.';
-        this.queueRender();
-      });
-      previewSpeaker.end(buffer);
-      this.bufferMessage = `Previewing loop (${loop.duration.toFixed(2)}s)`;
-    } else {
+    if (!Speaker) {
       const file = path.join(require('os').tmpdir(), `loop-preview-${Date.now()}.pcm`);
+      const buffer = Buffer.alloc(loop.samples.length * 2);
+      loop.samples.forEach((sample, index) => {
+        buffer.writeInt16LE(sample, index * 2);
+      });
       fs.writeFileSync(file, buffer);
       this.bufferMessage = `Speaker module missing. Raw PCM preview saved to ${file}`;
+      this.queueRender();
+      return;
     }
+    this.stopPreview();
+    const repeat = 3;
+    const buffer = Buffer.alloc(loop.samples.length * repeat * 2);
+    for (let r = 0; r < repeat; r += 1) {
+      loop.samples.forEach((sample, index) => {
+        buffer.writeInt16LE(sample, (r * loop.samples.length + index) * 2);
+      });
+    }
+    const previewSpeaker = new Speaker({ channels: 1, bitDepth: 16, sampleRate: loop.sampleRate });
+    previewSpeaker.on('close', () => {
+      if (this.previewing) {
+        this.stopPreview('Preview finished.');
+        this.mode = 'buffer';
+        this.queueRender();
+      }
+    });
+    previewSpeaker.end(buffer);
+    this.previewState = { speaker: previewSpeaker, loop };
+    this.previewing = true;
+    this.mode = 'buffer-preview';
+    this.bufferMessage = `Previewing ${loop.state.genre} loop (${(loop.duration * repeat).toFixed(2)}s)`;
+    this.previewTimeout = setTimeout(() => {
+      this.stopPreview('Preview finished.');
+      this.mode = 'buffer';
+      this.queueRender();
+    }, Math.max(1, Math.floor(loop.duration * repeat * 1000)));
     this.queueRender();
   }
 
@@ -357,8 +433,8 @@ class AppInterface {
     }
     if (key.name === 'return') {
       const snapshot = this.engine.currentLoopSnapshot(this.saveDialog.name);
-      const filePath = saveLoop(snapshot);
-      this.bufferMessage = `Loop saved to ${filePath}`;
+      const saved = saveLoop(snapshot);
+      this.bufferMessage = `Loop saved as ${saved.name}`;
       this.currentLoopName = snapshot.name || snapshot.generatedName;
       this.mode = 'live';
       this.saveDialog = null;
@@ -390,14 +466,130 @@ class AppInterface {
     this.queueRender();
   }
 
+  handleRestoreInput(key) {
+    if (!this.restorePrompt) {
+      this.beginLiveMode();
+      return;
+    }
+    if (key.name === 'y' || key.name === 'return') {
+      this.engine.setState(this.restorePrompt.state || {}, {
+        immediate: true,
+        seeds: this.restorePrompt.seeds,
+        force: true,
+      });
+      this.currentLoopName = this.restorePrompt.loopName || this.restorePrompt.state?.loadedLoop || 'last_session';
+      this.restorePrompt = null;
+      this.beginLiveMode();
+    } else if (key.name === 'n' || key.name === 'escape') {
+      this.restorePrompt = null;
+      this.beginLiveMode();
+    }
+  }
+
+  stopPreview(message) {
+    if (this.previewState?.speaker) {
+      try {
+        this.previewState.speaker.end();
+        if (this.previewState.speaker.close) {
+          this.previewState.speaker.close();
+        }
+      } catch (err) {
+        // ignore speaker shutdown errors
+      }
+    }
+    if (this.previewTimeout) {
+      clearTimeout(this.previewTimeout);
+      this.previewTimeout = null;
+    }
+    this.previewState = null;
+    this.previewing = false;
+    if (message) {
+      this.bufferMessage = message;
+    }
+  }
+
+  handlePreviewInput(key) {
+    if (!this.previewState) {
+      this.mode = 'buffer';
+      this.queueRender();
+      return;
+    }
+    const loop = this.previewState.loop;
+    if (key.name === 'space' || key.name === 'escape') {
+      this.stopPreview('Preview stopped.');
+      this.mode = 'buffer';
+      this.queueRender();
+    } else if (key.name === 'return') {
+      this.stopPreview();
+      if (loop) {
+        this.engine.setState(loop.state, { seeds: loop.seeds, force: true });
+        this.currentLoopName = `${loop.state.genre}_${Math.round(loop.duration)}s`;
+        this.bufferMessage = `Loaded loop from preview (${loop.state.genre})`;
+        this.mode = 'live';
+        this.queueRender();
+      }
+    }
+  }
+
   openLoadDialog() {
     this.mode = 'load';
     this.loopList = listLoops();
-    this.loadDialog = { index: 0 };
+    this.loadDialog = { index: 0, rename: null, confirmDelete: false };
     this.queueRender();
   }
 
-  handleLoadInput(key) {
+  handleLoadInput(key, str) {
+    if (this.loadDialog.confirmDelete) {
+      if (key.name === 'y' || key.name === 'return') {
+        const selected = this.loopList[this.loadDialog.index];
+        const loopName = selected ? (selected.name || selected.file) : '';
+        if (selected) {
+          deleteLoop(selected.file);
+          this.loopList = listLoops();
+          this.loadDialog.index = Math.max(0, Math.min(this.loadDialog.index, this.loopList.length - 1));
+          this.bufferMessage = `Deleted ${loopName}`;
+        }
+        this.loadDialog.confirmDelete = false;
+        this.queueRender();
+      } else if (key.name === 'n' || key.name === 'escape') {
+        this.loadDialog.confirmDelete = false;
+        this.queueRender();
+      }
+      return;
+    }
+
+    if (this.loadDialog.rename) {
+      if (key.name === 'return') {
+        const selected = this.loopList[this.loadDialog.index];
+        if (selected) {
+          const newName = this.loadDialog.rename.name.trim();
+          if (newName) {
+            const renamed = renameLoop(selected.file, newName);
+            this.bufferMessage = `Renamed to ${renamed.name}`;
+            this.loopList = listLoops();
+          }
+        }
+        this.loadDialog.rename = null;
+        this.queueRender();
+        return;
+      }
+      if (key.name === 'escape') {
+        this.loadDialog.rename = null;
+        this.queueRender();
+        return;
+      }
+      if (key.name === 'backspace') {
+        this.loadDialog.rename.name = this.loadDialog.rename.name.slice(0, -1);
+        this.queueRender();
+        return;
+      }
+      if (str && str.length === 1) {
+        this.loadDialog.rename.name += str;
+        this.queueRender();
+      }
+      return;
+    }
+
     if (key.name === 'escape') {
       this.mode = 'live';
       this.queueRender();
@@ -412,28 +604,21 @@ class AppInterface {
     } else if (key.name === 'return') {
       const selected = this.loopList[this.loadDialog.index];
       if (selected) {
-        this.engine.seeds = selected.seeds;
-        this.engine.setState(selected.state);
+        this.engine.setState(selected.state, { immediate: true, seeds: selected.seeds, force: true });
         this.mode = 'live';
         this.currentLoopName = selected.name || selected.file;
         this.bufferMessage = `Loaded loop ${this.currentLoopName}`;
         this.queueRender();
       }
     } else if (key.name === 'd') {
-      const selected = this.loopList[this.loadDialog.index];
-      if (selected) {
-        deleteLoop(selected.file);
-        this.loopList = listLoops();
-        this.loadDialog.index = Math.max(0, Math.min(this.loadDialog.index, this.loopList.length - 1));
+      if (this.loopList[this.loadDialog.index]) {
+        this.loadDialog.confirmDelete = true;
         this.queueRender();
       }
     } else if (key.name === 'n') {
       const selected = this.loopList[this.loadDialog.index];
       if (selected) {
-        const newName = `${selected.name || 'loop'}_${Date.now()}`;
-        const renamed = renameLoop(selected.file, newName);
-        this.bufferMessage = `Renamed to ${renamed}`;
-        this.loopList = listLoops();
+        this.loadDialog.rename = { name: selected.name || '' };
         this.queueRender();
       }
     }

@@ -28,13 +28,34 @@ function loopFilePath(name) {
   return path.join(LOOPS_DIR, `${sanitizeName(name)}.json`);
 }
 
+function normalizeDisplayName(name, fallback = 'loop') {
+  const trimmed = (name || '').trim();
+  return trimmed || fallback;
+}
+
+function uniqueLoopTarget(name, ignoreFile) {
+  ensureDirectories();
+  const base = sanitizeName(name);
+  let candidate = base;
+  let attempt = 1;
+  const ignore = ignoreFile ? path.join(LOOPS_DIR, ignoreFile) : null;
+  let filePath = path.join(LOOPS_DIR, `${candidate}.json`);
+  while (fs.existsSync(filePath) && filePath !== ignore) {
+    candidate = `${base}_${attempt}`;
+    attempt += 1;
+    filePath = path.join(LOOPS_DIR, `${candidate}.json`);
+  }
+  return { slug: candidate, filePath };
+}
+
 function saveLoop(loop) {
   ensureDirectories();
-  const displayName = loop.name || loop.generatedName || 'loop';
-  const filePath = loopFilePath(displayName);
+  const displayName = normalizeDisplayName(loop.name || loop.generatedName || 'loop');
+  const { slug, filePath } = uniqueLoopTarget(displayName);
   const payload = {
     meta: {
       name: displayName,
+      slug,
       createdAt: new Date().toISOString(),
     },
     state: loop.state,
@@ -42,7 +63,7 @@ function saveLoop(loop) {
     patterns: loop.patterns,
   };
   fs.writeFileSync(filePath, JSON.stringify(payload, null, 2), 'utf8');
-  return filePath;
+  return { path: filePath, name: displayName, slug };
 }
 
 function listLoops() {
@@ -81,13 +102,16 @@ function renameLoop(fileName, newName) {
     return false;
   }
   const raw = JSON.parse(fs.readFileSync(oldPath, 'utf8'));
+  const displayName = normalizeDisplayName(newName, raw.meta?.name || 'loop');
+  const { slug, filePath } = uniqueLoopTarget(displayName, fileName);
   raw.meta = raw.meta || {};
-  raw.meta.name = newName;
-  const sanitized = `${sanitizeName(newName)}.json`;
-  const newPath = path.join(LOOPS_DIR, sanitized);
-  fs.renameSync(oldPath, newPath);
-  fs.writeFileSync(newPath, JSON.stringify(raw, null, 2), 'utf8');
-  return sanitized;
+  raw.meta.name = displayName;
+  raw.meta.slug = slug;
+  if (filePath !== oldPath) {
+    fs.renameSync(oldPath, filePath);
+  }
+  fs.writeFileSync(filePath, JSON.stringify(raw, null, 2), 'utf8');
+  return { file: path.basename(filePath), name: displayName };
 }
 
 function saveTheme(theme) {
