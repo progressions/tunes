@@ -74,7 +74,6 @@ const QUEUE_HOLD_TIMEOUT = 140;
 
 const HARMONY_VIEW_COLUMNS = 64;
 const HARMONY_PLAYHEAD_COLUMN = Math.floor(HARMONY_VIEW_COLUMNS / 2);
-const HARMONY_PLAYHEAD_OFFSET = Math.floor(HARMONY_VIEW_COLUMNS / 4);
 const PLAYHEAD_COLOR = '#00ffff';
 
 const CHANNEL_VIS_COLORS = {
@@ -1112,9 +1111,7 @@ class AppInterface {
     if (width <= 0) {
       return 0;
     }
-    const half = Math.max(0, Math.floor(width / 2));
-    const offset = Math.min(half, HARMONY_PLAYHEAD_OFFSET);
-    return Math.max(0, Math.min(width - 1, half - offset));
+    return Math.max(0, Math.min(width - 1, Math.floor(width / 2)));
   }
 
   getHarmonyViewStart(totalSteps, width = HARMONY_VIEW_COLUMNS) {
