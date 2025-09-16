@@ -39,6 +39,29 @@ const DEFAULT_STATE = {
 
 const DUTY_CYCLES = [0.125, 0.25, 0.5, 0.75];
 
+const HARMONY_CHANNELS = ['pulse1', 'pulse2', 'triangle', 'noise'];
+const HARMONY_CHANNEL_OFFSETS = {
+  pulse1: 0,
+  pulse2: 12,
+  triangle: -12,
+  noise: 0,
+};
+const HARMONY_CHANNEL_VELOCITY = {
+  pulse1: 0.6,
+  pulse2: 0.55,
+  triangle: 0.75,
+};
+const HARMONY_NOISE_BASE = {
+  amplitude: 0,
+  period: 4,
+};
+const HARMONY_RULES = {
+  recentNotesPenalty: 0.5,
+  recentNotesWindow: 4,
+  minimumInterval: 1,
+  maximumRepeats: 3,
+};
+
 function parseTimeSignature(text) {
   const [numerator, denominator] = text.split('/').map(Number);
   return {
@@ -86,6 +109,80 @@ function shapeFromGenre(genre) {
 
 function clamp(value, min, max) {
   return Math.max(min, Math.min(max, value));
+}
+
+function normalizeInterval(interval) {
+  const mod = interval % 12;
+  return mod < 0 ? mod + 12 : mod;
+}
+
+function scaleIntervals(scale) {
+  const notes = SCALES[scale];
+  if (notes && notes.length) {
+    return notes;
+  }
+  return SCALES.major;
+}
+
+function classifyInterval(interval, scale) {
+  const normalized = normalizeInterval(interval);
+  if (normalized === 0) {
+    return 'root';
+  }
+  if (scale === 'minor') {
+    if (normalized === 3) {
+      return 'third';
+    }
+    if (normalized === 10) {
+      return 'seventh';
+    }
+  } else if (scale === 'blues') {
+    if (normalized === 3) {
+      return 'third';
+    }
+    if (normalized === 10) {
+      return 'seventh';
+    }
+  } else if (normalized === 4) {
+    return 'third';
+  } else if (normalized === 11) {
+    return 'seventh';
+  }
+  if (normalized === 7) {
+    return 'fifth';
+  }
+  return 'other';
+}
+
+function intervalWeight(interval, scale) {
+  const role = classifyInterval(interval, scale);
+  switch (role) {
+    case 'root':
+      return 0.3;
+    case 'third':
+      return 0.25;
+    case 'fifth':
+      return 0.25;
+    case 'seventh':
+      return 0.15;
+    default:
+      return 0.05;
+  }
+}
+
+function weightedPick(items, weights) {
+  const total = weights.reduce((sum, weight) => sum + weight, 0);
+  if (total <= 0) {
+    return items[Math.floor(Math.random() * items.length)];
+  }
+  let threshold = Math.random() * total;
+  for (let i = 0; i < items.length; i += 1) {
+    threshold -= weights[i];
+    if (threshold <= 0) {
+      return items[i];
+    }
+  }
+  return items[items.length - 1];
 }
 
 class NoiseSource {
@@ -400,6 +497,8 @@ class ChiptuneEngine extends EventEmitter {
     this.pendingPlayback = null;
     this.transition = null;
     this.filterState = { lastSample: 0 };
+    this.harmonyBuilder = null;
+    this.harmonyMemory = null;
     this.ensurePattern(true);
   }
 
@@ -417,6 +516,9 @@ class ChiptuneEngine extends EventEmitter {
   createPlayback(state, seeds = {}) {
     const generator = new PatternGenerator(state, seeds);
     const data = generator.generate();
+    if (this.harmonyMemory && !this.harmonyBuilder?.isActive) {
+      this.applyHarmonyMemoryToPattern(state, data);
+    }
     const playback = {
       state: { ...state },
       seeds: data.seeds,
@@ -679,6 +781,15 @@ class ChiptuneEngine extends EventEmitter {
       return;
     }
     this.targetState = newState;
+    if (this.harmonyBuilder?.isActive && updates.harmonyMode && updates.harmonyMode !== 'builder') {
+      this.harmonyBuilder.isActive = false;
+      this.harmonyBuilder = null;
+      this.emit('harmony', this.getHarmonyStatus());
+    }
+    if (this.harmonyBuilder?.isActive && (!updates.harmonyMode || updates.harmonyMode === 'builder')) {
+      this.updateHarmonyBuilderState(newState, updates);
+      return;
+    }
     if (immediate || !this.currentPlayback) {
       const playback = this.createPlayback(newState, seedSource);
       this.applyPlayback(playback, { initial: false });
@@ -721,6 +832,620 @@ class ChiptuneEngine extends EventEmitter {
     const intensity = clamp(genreSwing, 0, 0.75);
     const modifier = playback.stepIndex % 2 === 0 ? 1 + intensity : 1 - intensity;
     return Math.max(1, Math.round(base * modifier));
+  }
+
+  enterHarmonyMode() {
+    if (this.harmonyBuilder?.isActive) {
+      return this.getHarmonyStatus();
+    }
+    const baseState = { ...this.getState(), harmonyMode: 'builder' };
+    this.targetState = baseState;
+    const builder = this.createHarmonyBuilder(baseState);
+    this.harmonyBuilder = builder;
+    const playback = this.createHarmonyBuilderPlayback(builder, baseState);
+    this.applyPlayback(playback, { initial: false });
+    this.emit('harmony', this.getHarmonyStatus());
+    return this.getHarmonyStatus();
+  }
+
+  exitHarmonyMode() {
+    if (!this.harmonyBuilder || !this.harmonyBuilder.isActive) {
+      return this.harmonyMemory;
+    }
+    this.harmonyMemory = this.serializeHarmonyBuilder();
+    this.harmonyBuilder.isActive = false;
+    this.harmonyBuilder = null;
+    const nextState = { ...this.targetState, harmonyMode: 'progression' };
+    this.targetState = nextState;
+    this.setState({ harmonyMode: 'progression' }, { immediate: true, force: true });
+    this.emit('harmony', this.getHarmonyStatus());
+    return this.harmonyMemory;
+  }
+
+  isHarmonyModeActive() {
+    return Boolean(this.harmonyBuilder?.isActive);
+  }
+
+  selectHarmonyChannel(direction = 'next') {
+    const builder = this.harmonyBuilder;
+    if (!builder?.isActive) {
+      return this.getHarmonyStatus();
+    }
+    const index = HARMONY_CHANNELS.indexOf(builder.selectedChannel);
+    const delta = direction === 'prev' || direction === 'previous' ? -1 : 1;
+    const nextIndex = (index + delta + HARMONY_CHANNELS.length) % HARMONY_CHANNELS.length;
+    builder.selectedChannel = HARMONY_CHANNELS[nextIndex];
+    this.emit('harmony', this.getHarmonyStatus());
+    return this.getHarmonyStatus();
+  }
+
+  addHarmonyNote(channelId) {
+    const builder = this.harmonyBuilder;
+    if (!builder?.isActive) {
+      return this.getHarmonyStatus();
+    }
+    const channel = channelId || builder.selectedChannel;
+    const channelState = builder.channels?.[channel];
+    if (!channelState) {
+      return this.getHarmonyStatus();
+    }
+    const position = this.currentPlayback ? this.currentPlayback.stepIndex : 0;
+    if (channel === 'noise') {
+      this.addHarmonyNoiseEvent(channelState, position);
+    } else {
+      const interval = this.pickHarmonyInterval(channelState, builder);
+      if (interval == null) {
+        return this.getHarmonyStatus();
+      }
+      this.applyHarmonyInterval(channelState, position, interval);
+    }
+    builder.stats.totalNotesAdded += 1;
+    builder.stats.lastModified = Date.now();
+    this.syncHarmonyPlayback();
+    this.emit('harmony', this.getHarmonyStatus());
+    return this.getHarmonyStatus();
+  }
+
+  getHarmonyStatus() {
+    const builder = this.harmonyBuilder;
+    if (!builder || !builder.isActive) {
+      return {
+        isActive: false,
+        memory: this.harmonyMemory,
+      };
+    }
+    return {
+      isActive: true,
+      selectedChannel: builder.selectedChannel,
+      totalSteps: builder.totalSteps,
+      loopLength: builder.loopLength,
+      timeSignature: builder.timeSignature,
+      key: builder.baseKey,
+      scale: builder.scale,
+      totalNotesAdded: builder.stats.totalNotesAdded,
+      complexity: this.computeHarmonyComplexity(builder),
+      channels: HARMONY_CHANNELS.map((id) => {
+        const channelState = builder.channels[id];
+        return {
+          id,
+          type: id === 'noise' ? 'noise' : 'tone',
+          steps: channelState.steps,
+          addedCount: channelState.addedSteps ? channelState.addedSteps.size : 0,
+          muted: Boolean(channelState.muted),
+        };
+      }),
+    };
+  }
+
+  createHarmonyBuilder(state) {
+    if (this.harmonyMemory) {
+      return this.restoreHarmonyBuilderFromMemory(state);
+    }
+    return this.initializeHarmonyBuilder(state);
+  }
+
+  initializeHarmonyBuilder(state) {
+    const stepsPerMeasure = PatternGenerator.stepsPerMeasure(state.timeSignature);
+    const totalSteps = stepsPerMeasure * state.loopLength;
+    const baseMidi = midiForKey(state.key);
+    const builder = {
+      isActive: true,
+      selectedChannel: 'pulse1',
+      totalSteps,
+      stepsPerMeasure,
+      loopLength: state.loopLength,
+      timeSignature: state.timeSignature,
+      baseKey: state.key,
+      scale: state.scale,
+      channels: {},
+      stats: {
+        totalNotesAdded: 0,
+        createdAt: Date.now(),
+        lastModified: Date.now(),
+      },
+      state: { ...state, harmonyMode: 'builder' },
+    };
+    HARMONY_CHANNELS.forEach((channel) => {
+      if (channel === 'noise') {
+        builder.channels[channel] = this.initializeNoiseChannel(totalSteps);
+      } else {
+        const base = baseMidi + (HARMONY_CHANNEL_OFFSETS[channel] || 0);
+        builder.channels[channel] = this.initializeToneChannel(channel, totalSteps, base);
+      }
+    });
+    return builder;
+  }
+
+  restoreHarmonyBuilderFromMemory(state) {
+    const memory = this.harmonyMemory;
+    const stepsPerMeasure = PatternGenerator.stepsPerMeasure(state.timeSignature);
+    const totalSteps = stepsPerMeasure * state.loopLength;
+    const baseMidi = midiForKey(state.key);
+    const builder = {
+      isActive: true,
+      selectedChannel: memory.selectedChannel || 'pulse1',
+      totalSteps,
+      stepsPerMeasure,
+      loopLength: state.loopLength,
+      timeSignature: state.timeSignature,
+      baseKey: state.key,
+      scale: state.scale,
+      channels: {},
+      stats: {
+        totalNotesAdded: memory.stats?.totalNotesAdded || 0,
+        createdAt: memory.stats?.createdAt || Date.now(),
+        lastModified: Date.now(),
+      },
+      state: { ...state, harmonyMode: 'builder' },
+    };
+    HARMONY_CHANNELS.forEach((channel) => {
+      const memorySteps = memory.channels?.[channel] || [];
+      const muted = memory.mutes ? Boolean(memory.mutes[channel]) : false;
+      if (channel === 'noise') {
+        builder.channels[channel] = this.initializeNoiseChannel(totalSteps, memorySteps, muted);
+      } else {
+        const base = baseMidi + (HARMONY_CHANNEL_OFFSETS[channel] || 0);
+        builder.channels[channel] = this.initializeToneChannel(channel, totalSteps, base, memorySteps, muted);
+      }
+    });
+    return builder;
+  }
+
+  initializeToneChannel(channel, totalSteps, baseMidi, memory = [], muted = false) {
+    const steps = [];
+    const addedSteps = new Set();
+    for (let i = 0; i < totalSteps; i += 1) {
+      const source = memory[ memory.length ? i % memory.length : 0 ] || {};
+      const hasRestFlag = Object.prototype.hasOwnProperty.call(source, 'rest');
+      const defaultRest = memory.length
+        ? hasRestFlag
+          ? Boolean(source.rest)
+          : (source.midi !== undefined ? source.midi == null : false)
+        : i % 2 === 1;
+      const interval = source.interval ?? 0;
+      const velocity = source.velocity ?? HARMONY_CHANNEL_VELOCITY[channel] ?? 0.55;
+      const dutyCycle = source.dutyCycle ?? 0.5;
+      const isRest = defaultRest;
+      const midi = isRest ? null : baseMidi + interval;
+      const entry = {
+        interval,
+        velocity: isRest ? 0 : velocity,
+        dutyCycle,
+        midi,
+        rest: isRest,
+      };
+      if (!isRest && normalizeInterval(interval) !== 0) {
+        addedSteps.add(i);
+      }
+      steps.push(entry);
+    }
+    return {
+      type: 'tone',
+      channel,
+      baseMidi,
+      steps,
+      addedSteps,
+      recent: [],
+      lastInterval: 0,
+      repeatCount: 0,
+      muted,
+    };
+  }
+
+  initializeNoiseChannel(totalSteps, memory = [], muted = false) {
+    const steps = [];
+    const addedSteps = new Set();
+    for (let i = 0; i < totalSteps; i += 1) {
+      const source = memory[ memory.length ? i % memory.length : 0 ] || {};
+      const active = source.active !== undefined ? Boolean(source.active) : false;
+      const amplitude = source.amplitude ?? HARMONY_NOISE_BASE.amplitude;
+      const period = source.period ?? HARMONY_NOISE_BASE.period;
+      if (active && amplitude !== HARMONY_NOISE_BASE.amplitude) {
+        addedSteps.add(i);
+      }
+      steps.push({ active, amplitude, period });
+    }
+    return {
+      type: 'noise',
+      steps,
+      addedSteps,
+      recent: [],
+      muted,
+    };
+  }
+
+  createHarmonyBuilderPlayback(builder, state) {
+    const toneSteps = (channel) => {
+      const channelState = builder.channels[channel];
+      return channelState.steps.map((step) => {
+        const rest = Boolean(step.rest) || step.midi == null;
+        if (channelState.muted) {
+          return {
+            midi: null,
+            velocity: 0,
+            dutyCycle: step.dutyCycle ?? 0.5,
+            rest,
+          };
+        }
+        const interval = step.interval ?? 0;
+        const midi = rest ? null : channelState.baseMidi + interval;
+        const velocity = rest ? 0 : step.velocity ?? HARMONY_CHANNEL_VELOCITY[channel] ?? 0.55;
+        return {
+          midi,
+          velocity,
+          dutyCycle: step.dutyCycle ?? 0.5,
+          rest,
+        };
+      });
+    };
+    const noiseSteps = () => {
+      const channelState = builder.channels.noise;
+      return channelState.steps.map((step) => {
+        if (channelState.muted) {
+          return { active: false, amplitude: 0, period: step.period ?? HARMONY_NOISE_BASE.period };
+        }
+        return {
+          active: Boolean(step.active),
+          amplitude: step.amplitude ?? HARMONY_NOISE_BASE.amplitude,
+          period: step.period ?? HARMONY_NOISE_BASE.period,
+        };
+      });
+    };
+    const pattern = {
+      totalSteps: builder.totalSteps,
+      stepsPerMeasure: builder.stepsPerMeasure,
+      pulse1: toneSteps('pulse1'),
+      pulse2: toneSteps('pulse2'),
+      triangle: toneSteps('triangle'),
+      noise: noiseSteps(),
+    };
+    const playback = {
+      state: { ...state, harmonyMode: 'builder' },
+      seeds: this.seeds || {},
+      pattern,
+      stepIndex: 0,
+      samplesIntoStep: 0,
+      samplesPerStep: this.computeSamplesPerStep(state),
+      stepSamplesTarget: 0,
+      pulse1: new PulsePlayback(pattern.pulse1, this.sampleRate),
+      pulse2: new PulsePlayback(pattern.pulse2, this.sampleRate),
+      triangle: new TrianglePlayback(pattern.triangle, this.sampleRate),
+      noise: new NoisePlayback(pattern.noise),
+    };
+    const currentStep = this.currentPlayback ? this.currentPlayback.stepIndex : 0;
+    this.setPlaybackStep(playback, currentStep, false);
+    return playback;
+  }
+
+  updateHarmonyBuilderState(state) {
+    const builder = this.harmonyBuilder;
+    if (!builder?.isActive) {
+      return;
+    }
+    const stepsPerMeasure = PatternGenerator.stepsPerMeasure(state.timeSignature);
+    const totalSteps = stepsPerMeasure * state.loopLength;
+    if (builder.stepsPerMeasure !== stepsPerMeasure || builder.totalSteps !== totalSteps) {
+      HARMONY_CHANNELS.forEach((channel) => {
+        const channelState = builder.channels[channel];
+        const oldSteps = channelState.steps;
+        const newSteps = [];
+        for (let i = 0; i < totalSteps; i += 1) {
+          const source = oldSteps[oldSteps.length ? i % oldSteps.length : 0];
+          if (channel === 'noise') {
+            newSteps.push({ ...source });
+          } else {
+            const hasRestFlag = Object.prototype.hasOwnProperty.call(source, 'rest');
+            const rest = hasRestFlag ? Boolean(source.rest) : (source.midi !== undefined ? source.midi == null : false);
+            newSteps.push({
+              ...source,
+              midi: rest ? null : channelState.baseMidi + (source.interval ?? 0),
+              rest,
+              velocity: rest ? 0 : source.velocity,
+            });
+          }
+        }
+        channelState.steps = newSteps;
+        if (channelState.addedSteps) {
+          channelState.addedSteps = new Set(Array.from(channelState.addedSteps).filter((index) => index < totalSteps));
+        }
+      });
+      builder.stepsPerMeasure = stepsPerMeasure;
+      builder.totalSteps = totalSteps;
+      builder.loopLength = state.loopLength;
+      builder.timeSignature = state.timeSignature;
+    }
+    const baseMidi = midiForKey(state.key);
+    builder.baseKey = state.key;
+    builder.scale = state.scale;
+    HARMONY_CHANNELS.forEach((channel) => {
+      const channelState = builder.channels[channel];
+      if (channel === 'noise') {
+        return;
+      }
+      channelState.baseMidi = baseMidi + (HARMONY_CHANNEL_OFFSETS[channel] || 0);
+      channelState.steps.forEach((step) => {
+        const interval = step.interval ?? 0;
+        if (step.rest) {
+          step.midi = null;
+          step.velocity = 0;
+        } else {
+          step.midi = channelState.baseMidi + interval;
+          if (step.velocity == null || step.velocity === 0) {
+            step.velocity = HARMONY_CHANNEL_VELOCITY[channel] ?? 0.5;
+          }
+        }
+      });
+    });
+    builder.state = { ...state, harmonyMode: 'builder' };
+    builder.stats.lastModified = Date.now();
+    const playback = this.createHarmonyBuilderPlayback(builder, builder.state);
+    this.applyPlayback(playback, { initial: false });
+    this.emit('harmony', this.getHarmonyStatus());
+  }
+
+  pickHarmonyInterval(channelState, builder) {
+    const intervals = scaleIntervals(builder.scale);
+    const available = intervals.filter((interval) => this.calculateToneUsage(channelState, interval) < 0.5);
+    const pool = available.length ? available : intervals;
+    const allowed = pool.filter((interval) => this.isIntervalAllowed(channelState, interval));
+    const options = allowed.length ? allowed : pool;
+    if (!options.length) {
+      return null;
+    }
+    const weights = options.map((interval) => {
+      let weight = intervalWeight(interval, builder.scale);
+      const normalized = normalizeInterval(interval);
+      if (channelState.recent.includes(normalized)) {
+        weight *= 1 - HARMONY_RULES.recentNotesPenalty;
+      }
+      return Math.max(weight, 0.001);
+    });
+    return weightedPick(options, weights);
+  }
+
+  isIntervalAllowed(channelState, interval) {
+    if (channelState.lastInterval == null) {
+      return true;
+    }
+    const last = normalizeInterval(channelState.lastInterval);
+    const current = normalizeInterval(interval);
+    const diff = Math.abs(current - last);
+    const circular = Math.min(diff, 12 - diff);
+    if (circular < HARMONY_RULES.minimumInterval) {
+      if (current === last) {
+        return (channelState.repeatCount || 0) < HARMONY_RULES.maximumRepeats;
+      }
+      return false;
+    }
+    return true;
+  }
+
+  calculateToneUsage(channelState, interval) {
+    if (!channelState.steps.length) {
+      return 0;
+    }
+    const normalized = normalizeInterval(interval);
+    const matches = channelState.steps.filter((step) => !step.rest && step.midi != null && normalizeInterval(step.interval ?? 0) === normalized).length;
+    return matches / channelState.steps.length;
+  }
+
+  applyHarmonyInterval(channelState, position, interval) {
+    if (!channelState.steps.length) {
+      return;
+    }
+    const index = position % channelState.steps.length;
+    const step = channelState.steps[index];
+    step.rest = false;
+    step.interval = interval;
+    step.velocity = this.randomVelocity(channelState.channel);
+    step.dutyCycle = this.randomDutyCycle();
+    step.midi = channelState.baseMidi + interval;
+    if (channelState.addedSteps) {
+      channelState.addedSteps.add(index);
+    }
+    const normalized = normalizeInterval(interval);
+    const last = channelState.lastInterval != null ? normalizeInterval(channelState.lastInterval) : null;
+    if (last != null && normalized === last) {
+      channelState.repeatCount = (channelState.repeatCount || 0) + 1;
+    } else {
+      channelState.repeatCount = 1;
+    }
+    channelState.lastInterval = interval;
+    channelState.recent.push(normalized);
+    while (channelState.recent.length > HARMONY_RULES.recentNotesWindow) {
+      channelState.recent.shift();
+    }
+  }
+
+  addHarmonyNoiseEvent(channelState, position) {
+    if (!channelState.steps.length) {
+      return;
+    }
+    const index = position % channelState.steps.length;
+    const step = channelState.steps[index];
+    step.active = true;
+    step.amplitude = clamp(0.25 + Math.random() * 0.5, 0.1, 1);
+    step.period = [1, 2, 4, 8][Math.floor(Math.random() * 4)];
+    if (channelState.addedSteps) {
+      channelState.addedSteps.add(index);
+    }
+    channelState.recent.push(step.active);
+    while (channelState.recent.length > HARMONY_RULES.recentNotesWindow) {
+      channelState.recent.shift();
+    }
+    this.syncHarmonyPlayback();
+  }
+
+  toggleHarmonyMute(channelId) {
+    const builder = this.harmonyBuilder;
+    if (!builder?.isActive) {
+      return this.getHarmonyStatus();
+    }
+    const channel = channelId || builder.selectedChannel;
+    const channelState = builder.channels?.[channel];
+    if (!channelState) {
+      return this.getHarmonyStatus();
+    }
+    channelState.muted = !channelState.muted;
+    builder.stats.lastModified = Date.now();
+    this.syncHarmonyPlayback();
+    this.emit('harmony', this.getHarmonyStatus());
+    return this.getHarmonyStatus();
+  }
+
+  randomVelocity(channel) {
+    const base = HARMONY_CHANNEL_VELOCITY[channel] ?? 0.55;
+    const spread = 0.25;
+    return clamp(base + (Math.random() - 0.5) * spread, 0.2, 1);
+  }
+
+  randomDutyCycle() {
+    return DUTY_CYCLES[Math.floor(Math.random() * DUTY_CYCLES.length)];
+  }
+
+  syncHarmonyPlayback() {
+    if (!this.harmonyBuilder?.isActive) {
+      return;
+    }
+    const builder = this.harmonyBuilder;
+    const state = builder.state || { ...this.getState(), harmonyMode: 'builder' };
+    const playback = this.createHarmonyBuilderPlayback(builder, state);
+    const currentStep = this.currentPlayback ? this.currentPlayback.stepIndex : 0;
+    const samplesIntoStep = this.currentPlayback ? this.currentPlayback.samplesIntoStep : 0;
+    playback.stepIndex = currentStep;
+    playback.samplesIntoStep = samplesIntoStep;
+    this.setPlaybackStep(playback, currentStep, false);
+    this.applyPlayback(playback, { initial: false });
+  }
+
+  computeHarmonyComplexity(builder) {
+    const tonalChannels = ['pulse1', 'pulse2', 'triangle'];
+    if (!builder.totalSteps) {
+      return 'low';
+    }
+    let filled = 0;
+    tonalChannels.forEach((channel) => {
+      const channelState = builder.channels[channel];
+      if (!channelState) {
+        return;
+      }
+      filled += channelState.steps.reduce((count, step) => {
+        if (step.rest || step.midi == null) {
+          return count;
+        }
+        return count + (normalizeInterval(step.interval ?? 0) !== 0 ? 1 : 0);
+      }, 0);
+    });
+    const total = builder.totalSteps * tonalChannels.length;
+    const ratio = total > 0 ? filled / total : 0;
+    if (ratio < 0.2) {
+      return 'low';
+    }
+    if (ratio < 0.5) {
+      return 'medium';
+    }
+    return 'high';
+  }
+
+  serializeHarmonyBuilder() {
+    if (!this.harmonyBuilder) {
+      return null;
+    }
+    const builder = this.harmonyBuilder;
+    const channels = {};
+    const mutes = {};
+    HARMONY_CHANNELS.forEach((channel) => {
+      const channelState = builder.channels[channel];
+      mutes[channel] = Boolean(channelState.muted);
+      if (channel === 'noise') {
+        channels[channel] = channelState.steps.map((step) => ({
+          active: Boolean(step.active),
+          amplitude: step.amplitude,
+          period: step.period,
+        }));
+      } else {
+        channels[channel] = channelState.steps.map((step) => ({
+          interval: step.interval ?? 0,
+          velocity: step.velocity,
+          dutyCycle: step.dutyCycle,
+          rest: Boolean(step.rest) || step.midi == null,
+        }));
+      }
+    });
+    return {
+      channels,
+      totalSteps: builder.totalSteps,
+      stepsPerMeasure: builder.stepsPerMeasure,
+      loopLength: builder.loopLength,
+      timeSignature: builder.timeSignature,
+      key: builder.baseKey,
+      scale: builder.scale,
+      stats: { ...builder.stats },
+      selectedChannel: builder.selectedChannel,
+      mutes,
+    };
+  }
+
+  applyHarmonyMemoryToPattern(state, pattern) {
+    if (!this.harmonyMemory) {
+      return;
+    }
+    const memory = this.harmonyMemory;
+    const baseMidi = midiForKey(state.key);
+    const totalSteps = pattern.totalSteps || (pattern.pulse1 ? pattern.pulse1.length : 0);
+    HARMONY_CHANNELS.forEach((channel) => {
+      const channelMemory = memory.channels?.[channel];
+      const muted = memory.mutes ? Boolean(memory.mutes[channel]) : false;
+      if (!channelMemory || !channelMemory.length) {
+        return;
+      }
+      if (channel === 'noise') {
+        pattern.noise = pattern.noise || [];
+        for (let i = 0; i < totalSteps; i += 1) {
+          const source = channelMemory[i % channelMemory.length];
+          pattern.noise[i] = {
+            active: muted ? false : Boolean(source.active),
+            amplitude: muted ? 0 : source.amplitude ?? HARMONY_NOISE_BASE.amplitude,
+            period: source.period ?? HARMONY_NOISE_BASE.period,
+          };
+        }
+        return;
+      }
+      const offset = HARMONY_CHANNEL_OFFSETS[channel] || 0;
+      const channelPattern = pattern[channel] || [];
+      for (let i = 0; i < totalSteps; i += 1) {
+        const source = channelMemory[i % channelMemory.length];
+        const hasRestFlag = Object.prototype.hasOwnProperty.call(source, 'rest');
+        const rest = hasRestFlag ? Boolean(source.rest) : (source.midi !== undefined ? source.midi == null : false);
+        channelPattern[i] = {
+          midi: muted || rest ? null : baseMidi + offset + (source.interval ?? 0),
+          velocity: muted || rest ? 0 : source.velocity ?? HARMONY_CHANNEL_VELOCITY[channel] ?? 0.5,
+          dutyCycle: source.dutyCycle ?? 0.5,
+          rest,
+        };
+      }
+      pattern[channel] = channelPattern;
+    });
   }
 
   currentLoopSnapshot(name) {

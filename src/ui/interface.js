@@ -69,6 +69,74 @@ const FLOW_CHARSETS = {
   },
 };
 
+const HARMONY_CHANNEL_ORDER = ['pulse1', 'pulse2', 'triangle', 'noise'];
+const HARMONY_CONTROL_LAYOUT = [
+  [
+    { key: 'P', label: 'Add Note' },
+    { key: 'M', label: 'Mute Channel' },
+    { key: '[', label: 'Prev Channel' },
+    { key: ']', label: 'Next Channel' },
+  ],
+  [
+    { key: 'H', label: 'Exit H Mode' },
+    { key: 'B', label: 'Buffer' },
+    { key: 'Ctrl+S', label: 'Save' },
+    { key: 'Ctrl+L', label: 'Load' },
+    { key: 'Q', label: 'Quit' },
+  ],
+  [
+    { key: 'T', label: 'Tempo' },
+    { key: 'G', label: 'Genre' },
+    { key: 'K', label: 'Key' },
+    { key: 'S', label: 'Scale' },
+    { key: 'L', label: 'Loop' },
+    { key: 'W', label: 'Swing' },
+  ],
+];
+
+const HARMONY_SYMBOLS = {
+  root: '∿',
+  third: '≈',
+  fifth: '~',
+  seventh: '^',
+  other: '·',
+};
+
+function normalizeIntervalValue(interval) {
+  const mod = interval % 12;
+  return mod < 0 ? mod + 12 : mod;
+}
+
+function classifyHarmonyInterval(interval, scale) {
+  const normalized = normalizeIntervalValue(interval);
+  if (normalized === 0) {
+    return 'root';
+  }
+  if (scale === 'minor') {
+    if (normalized === 3) {
+      return 'third';
+    }
+    if (normalized === 10) {
+      return 'seventh';
+    }
+  } else if (scale === 'blues') {
+    if (normalized === 3) {
+      return 'third';
+    }
+    if (normalized === 10) {
+      return 'seventh';
+    }
+  } else if (normalized === 4) {
+    return 'third';
+  } else if (normalized === 11) {
+    return 'seventh';
+  }
+  if (normalized === 7) {
+    return 'fifth';
+  }
+  return 'other';
+}
+
 const CONTROL_LAYOUT = [
   [
     { key: 'T', label: 'Tempo' },
@@ -79,7 +147,7 @@ const CONTROL_LAYOUT = [
     { key: 'W', label: 'Swing' },
   ],
   [
-    { key: 'H', label: 'Harmony' },
+    { key: 'H', label: 'Harmony Mode' },
     { key: '3', label: 'Time' },
     { key: '4', label: 'Time' },
     { key: 'B', label: 'Buffer' },
@@ -118,6 +186,8 @@ class AppInterface {
     };
     this.maxFlowSamples = 400;
     this.lastLevels = null;
+    this.harmonyStatus = this.engine.getHarmonyStatus();
+    this.returnMode = 'live';
   }
 
   async start() {
@@ -179,6 +249,10 @@ class AppInterface {
     });
     this.engine.on('pattern', () => this.queueRender());
     this.engine.on('loopGenerated', () => this.queueRender());
+    this.engine.on('harmony', (status) => {
+      this.harmonyStatus = status;
+      this.queueRender();
+    });
   }
 
   registerStateChange(state) {
@@ -254,9 +328,14 @@ class AppInterface {
   renderMainScreen(status, width, height, variant) {
     const lines = [];
     const isBufferMode = this.mode === 'buffer' || this.mode === 'buffer-preview';
+    const isHarmonyMode = this.mode === 'harmony';
     const headerTitle = this.drawBorder('top', 'CHIPTUNE GENERATOR', width);
-    const sessionText = isBufferMode ? '⏯️ Buffer Playback Mode ⏯️' : '🎵 Live Session Active 🎵';
-    const sectionTitle = isBufferMode ? colorize(palette.subtitle, centerText(sessionText, width - 2)) : colorize(palette.subtitle, centerText(sessionText, width - 2));
+    const sessionText = isBufferMode
+      ? '⏯️ Buffer Playback Mode ⏯️'
+      : isHarmonyMode
+        ? '🎼 Harmony Building Mode 🎼'
+        : '🎵 Live Session Active 🎵';
+    const sectionTitle = colorize(palette.subtitle, centerText(sessionText, width - 2));
 
     lines.push(headerTitle);
     lines.push(this.wrapRow(sectionTitle, width));
@@ -269,7 +348,9 @@ class AppInterface {
 
     const flowRows = isBufferMode
       ? this.renderBufferRows(status, width, variant)
-      : this.renderFlowRows(status, width, variant);
+      : isHarmonyMode
+        ? this.renderHarmonyRows(status, width, variant)
+        : this.renderFlowRows(status, width, variant);
     flowRows.forEach((row) => lines.push(this.wrapRow(row, width)));
 
     lines.push(this.drawBorder('section', 'STATUS', width));
@@ -325,7 +406,11 @@ class AppInterface {
       this.formatParam('Tempo', `${state.tempo} BPM`, 'tempo'),
       this.formatParam('Loop', `${state.loopLength} bars`, 'loopLength'),
       this.formatParam('Swing', state.swing ? 'ON' : 'OFF', 'swing'),
-      this.formatParam('Harmony', state.harmonyMode === 'drone' ? 'DRONE' : 'PROG', 'harmonyMode'),
+      this.formatParam('Harmony', this.mode === 'harmony' || state.harmonyMode === 'builder'
+        ? 'H MODE'
+        : state.harmonyMode === 'drone'
+          ? 'DRONE'
+          : 'PROG', 'harmonyMode'),
     ];
     const innerWidth = width - 2;
     const segmentCount = row1.length;
@@ -361,6 +446,62 @@ class AppInterface {
       const flowLine = this.buildFlowLine(channel, flowWidth, baseGradient);
       return `${label}${flowLine}`;
     });
+  }
+
+  renderHarmonyRows(status, width, variant) {
+    const harmony = this.harmonyStatus;
+    const innerWidth = width - 2;
+    const labelWidth = 8;
+    const arrowWidth = 2;
+    const patternWidth = Math.max(10, innerWidth - labelWidth - arrowWidth);
+    const baseGradient = gradient(genreGradient(palette.flowGradient, status.state.genre), patternWidth);
+    return HARMONY_CHANNEL_ORDER.map((channelId) => {
+      const channelLabel = padText(`${CHANNEL_NAMES[channelId]} `, labelWidth);
+      const channelInfo = harmony?.channels?.find((channel) => channel.id === channelId) || { steps: [], type: channelId === 'noise' ? 'noise' : 'tone', muted: false };
+      const isSelected = Boolean(harmony?.isActive && harmony.selectedChannel === channelId);
+      const isMuted = Boolean(channelInfo.muted);
+      const pattern = this.buildHarmonyPattern(channelInfo, patternWidth, baseGradient, harmony?.scale || status.state.scale, isSelected, isMuted);
+      const labelColor = isSelected ? palette.paramActive : isMuted ? palette.inactive : palette.subtitle;
+      const arrow = isSelected ? colorize('#ff6b9d', isMuted ? ' M' : ' ←') : isMuted ? colorize(palette.inactive, ' M') : '  ';
+      return `${colorize(labelColor, channelLabel)}${pattern}${arrow}`;
+    });
+  }
+
+  buildHarmonyPattern(channelInfo, width, grad, scale, highlight, muted = false) {
+    const steps = channelInfo.steps || [];
+    if (!steps.length) {
+      return ' '.repeat(width);
+    }
+    const total = steps.length;
+    const chars = [];
+    for (let index = 0; index < width; index += 1) {
+      const stepIndex = Math.min(total - 1, Math.floor((index / Math.max(1, width - 1)) * (total - 1)));
+      const step = steps[stepIndex];
+      let char;
+      if (channelInfo.type === 'noise') {
+        if (!step || !step.active || step.amplitude < 0.1) {
+          char = ' ';
+        } else if (step.amplitude > 0.65) {
+          char = '▓';
+        } else if (step.amplitude > 0.45) {
+          char = '▒';
+        } else {
+          char = '░';
+        }
+      } else {
+        if (!step || step.rest || step.midi == null) {
+          char = ' ';
+        } else {
+          const interval = step?.interval ?? 0;
+          const role = classifyHarmonyInterval(interval, scale || 'major');
+          char = HARMONY_SYMBOLS[role] || HARMONY_SYMBOLS.other;
+        }
+      }
+      const baseColor = highlight ? blend(grad[index], palette.paramActive, 0.4) : grad[index];
+      const color = muted ? blend(baseColor, palette.inactive, 0.55) : baseColor;
+      chars.push(colorize(color, char));
+    }
+    return chars.join('');
   }
 
   buildFlowLine(channel, width, grad) {
@@ -414,12 +555,28 @@ class AppInterface {
     const message = this.bufferMessage ? colorize(palette.paramChanged, this.bufferMessage) : '';
     const firstLine = padAnsi(`${buffer}    ${session}`, innerWidth);
     const secondLine = padAnsi(message, innerWidth);
-    return [firstLine, secondLine];
+    const harmonyInfo = this.mode === 'harmony' && this.harmonyStatus?.isActive
+      ? (() => {
+        const selected = CHANNEL_NAMES[this.harmonyStatus.selectedChannel] || this.harmonyStatus.selectedChannel || 'Ch1';
+        const notes = this.harmonyStatus.totalNotesAdded || 0;
+        const complexity = this.harmonyStatus.complexity || 'low';
+        const channelInfo = this.harmonyStatus.channels?.find((channel) => channel.id === this.harmonyStatus.selectedChannel);
+        const muted = channelInfo ? channelInfo.muted : false;
+        const statusText = muted ? 'MUTED' : `${complexity.toUpperCase()}`;
+        return colorize(palette.paramValue, `Harmony: ${selected} • Notes ${notes} • ${statusText}`);
+      })()
+      : '';
+    const lines = [firstLine, secondLine];
+    if (harmonyInfo) {
+      lines.push(padAnsi(harmonyInfo, innerWidth));
+    }
+    return lines;
   }
 
   renderControlRows(width, variant) {
     const innerWidth = width - 2;
-    const rows = CONTROL_LAYOUT.map((row) => {
+    const layout = this.mode === 'harmony' ? HARMONY_CONTROL_LAYOUT : CONTROL_LAYOUT;
+    const rows = layout.map((row) => {
       const segments = row.map((item) => this.renderControl(item.key, item.label));
       const joined = segments.join('  ');
       return padAnsi(joined, innerWidth, 'center');
@@ -558,6 +715,9 @@ class AppInterface {
       case 'restore':
         this.handleRestoreInput(key);
         return;
+      case 'harmony':
+        this.handleHarmonyInput(key);
+        return;
       default:
         break;
     }
@@ -594,7 +754,7 @@ class AppInterface {
         this.engine.setState({ swing: !state.swing });
         break;
       case 'h':
-        this.toggleHarmonyMode();
+        this.enterHarmonyMode();
         break;
       case '3':
         this.engine.setState({ timeSignature: '3/4' });
@@ -603,9 +763,7 @@ class AppInterface {
         this.engine.setState({ timeSignature: '4/4' });
         break;
       case 'b':
-        this.mode = 'buffer';
-        this.bufferSelection = 0;
-        this.queueRender();
+        this.openBufferMode();
         break;
       case 'q':
         this.stop();
@@ -615,6 +773,127 @@ class AppInterface {
     }
   }
 
+  handleHarmonyInput(key) {
+    if (key.ctrl) {
+      if (key.name === 's') {
+        this.openSaveDialog();
+      } else if (key.name === 'l') {
+        this.openLoadDialog();
+      }
+      return;
+    }
+    const state = this.engine.getState();
+    const name = key.name || '';
+    const sequence = key.sequence || '';
+    const target = (name || sequence || '').toLowerCase();
+    const isPrevChannel = target === '[' || target === 'left bracket' || sequence === '[' || sequence === '{' || target === 'oem_4';
+    const isNextChannel = target === ']' || target === 'right bracket' || sequence === ']' || sequence === '}' || target === 'oem_6';
+    switch (target) {
+      case 'p':
+        this.addHarmonyNote();
+        break;
+      case '[':
+        this.selectHarmonyChannel('prev');
+        break;
+      case ']':
+        this.selectHarmonyChannel('next');
+        break;
+      case 'm':
+        this.toggleHarmonyMute();
+        break;
+      case 'h':
+        this.exitHarmonyMode();
+        break;
+      case 't':
+        this.adjustTempo(key.shift ? -1 : 1);
+        break;
+      case 'g':
+        this.engine.setState({ genre: this.cycle(GENRES, state.genre, key.shift) });
+        break;
+      case 'k':
+        this.engine.setState({ key: this.cycle(KEYS, state.key, key.shift) });
+        break;
+      case 's':
+        this.engine.setState({ scale: this.cycle(SCALES, state.scale, key.shift) });
+        break;
+      case 'l':
+        this.engine.setState({ loopLength: parseInt(this.cycle(LOOP_LENGTHS, state.loopLength, key.shift), 10) });
+        break;
+      case 'w':
+        this.engine.setState({ swing: !state.swing });
+        break;
+      case '3':
+        this.engine.setState({ timeSignature: '3/4' });
+        break;
+      case '4':
+        this.engine.setState({ timeSignature: '4/4' });
+        break;
+      case 'b':
+        this.openBufferMode();
+        break;
+      case 'q':
+        this.stop();
+        break;
+      default:
+        if (isPrevChannel) {
+          this.selectHarmonyChannel('prev');
+        } else if (isNextChannel) {
+          this.selectHarmonyChannel('next');
+        }
+        break;
+    }
+  }
+
+  enterHarmonyMode() {
+    if (this.engine.isHarmonyModeActive()) {
+      this.mode = 'harmony';
+      this.queueRender();
+      return;
+    }
+    const status = this.engine.enterHarmonyMode();
+    this.harmonyStatus = status;
+    this.mode = 'harmony';
+    this.queueRender();
+  }
+
+  exitHarmonyMode() {
+    this.engine.exitHarmonyMode();
+    this.harmonyStatus = this.engine.getHarmonyStatus();
+    this.mode = 'live';
+    this.queueRender();
+  }
+
+  addHarmonyNote() {
+    const status = this.engine.addHarmonyNote();
+    if (status) {
+      this.harmonyStatus = status;
+    }
+    this.queueRender();
+  }
+
+  selectHarmonyChannel(direction) {
+    const status = this.engine.selectHarmonyChannel(direction === 'prev' ? 'prev' : 'next');
+    if (status) {
+      this.harmonyStatus = status;
+    }
+    this.queueRender();
+  }
+
+  toggleHarmonyMute() {
+    const status = this.engine.toggleHarmonyMute();
+    if (status) {
+      this.harmonyStatus = status;
+    }
+    this.queueRender();
+  }
+
+  openBufferMode() {
+    this.returnMode = this.mode;
+    this.mode = 'buffer';
+    this.bufferSelection = 0;
+    this.queueRender();
+  }
+
   cycle(list, current, backwards = false) {
     const index = list.indexOf(current);
     if (index === -1) {
@@ -622,12 +901,6 @@ class AppInterface {
     }
     const delta = backwards ? -1 : 1;
     return list[(index + delta + list.length) % list.length];
-  }
-
-  toggleHarmonyMode() {
-    const state = this.engine.getState();
-    const next = state.harmonyMode === 'drone' ? 'progression' : 'drone';
-    this.engine.setState({ harmonyMode: next });
   }
 
   normalizeState(state) {
@@ -643,7 +916,10 @@ class AppInterface {
   handleBufferInput(key) {
     const loops = this.engine.getStatus().loopHistory;
     if (key.name === 'escape' || key.name === 'q') {
-      this.mode = 'live';
+      const harmonyStatus = this.engine.getHarmonyStatus();
+      this.harmonyStatus = harmonyStatus;
+      this.mode = harmonyStatus.isActive && this.returnMode === 'harmony' ? 'harmony' : 'live';
+      this.returnMode = 'live';
       this.queueRender();
       return;
     }
@@ -660,7 +936,10 @@ class AppInterface {
         this.engine.setState(nextState, { seeds: selected.seeds, force: true });
         this.bufferMessage = `Loaded loop from buffer (${selected.state.genre})`;
         this.currentLoopName = `${selected.state.genre}_${Math.round(selected.duration)}s`;
-        this.mode = 'live';
+        const harmonyStatus = this.engine.getHarmonyStatus();
+        this.harmonyStatus = harmonyStatus;
+        this.mode = harmonyStatus.isActive && this.returnMode === 'harmony' ? 'harmony' : 'live';
+        this.returnMode = 'live';
         this.queueRender();
       }
     } else if (key.name === 'p') {
