@@ -74,6 +74,7 @@ const QUEUE_HOLD_TIMEOUT = 140;
 
 const HARMONY_VIEW_COLUMNS = 64;
 const HARMONY_PLAYHEAD_COLUMN = Math.floor(HARMONY_VIEW_COLUMNS / 2);
+const HARMONY_PLAYHEAD_OFFSET = Math.floor(HARMONY_VIEW_COLUMNS / 4);
 const PLAYHEAD_COLOR = '#00ffff';
 
 const CHANNEL_VIS_COLORS = {
@@ -273,6 +274,8 @@ class AppInterface {
       step: 0,
       total: 1,
     };
+    this.isPaused = false;
+    this.editCursorStep = 0;
     this.returnMode = 'live';
   }
 
@@ -651,6 +654,18 @@ class AppInterface {
     hold.last = 0;
   }
 
+  syncPlaybackToCursor() {
+    if (!this.harmonyStatus?.isActive || !this.engine.currentPlayback) {
+      return;
+    }
+    const totalSteps = Math.max(1, this.harmonyStatus.totalSteps || this.playhead.total || 1);
+    const target = this.isPaused
+      ? ((this.editCursorStep % totalSteps) + totalSteps) % totalSteps
+      : ((this.playhead.step % totalSteps) + totalSteps) % totalSteps;
+    this.engine.setPlaybackStep(this.engine.currentPlayback, target, true);
+    this.playhead.step = target;
+  }
+
   handleQueueHoldPress() {
     this.ensureQueueHold();
     const hold = this.noteQueue.hold;
@@ -691,6 +706,36 @@ class AppInterface {
       this.commitQueuedNote();
     }
     this.resetQueueHoldState();
+  }
+
+  togglePause() {
+    if (!this.harmonyStatus?.isActive) {
+      return;
+    }
+    if (this.isPaused) {
+      this.isPaused = false;
+      this.syncPlaybackToCursor();
+      this.engine.resume();
+      this.queueRender();
+      return;
+    }
+    this.editCursorStep = this.playhead.step;
+    this.isPaused = true;
+    this.resetQueueHoldState();
+    this.engine.pause();
+    this.queueRender();
+  }
+
+  moveEditCursor(direction, fine = false) {
+    if (!this.isPaused || !this.harmonyStatus?.isActive) {
+      return;
+    }
+    const totalSteps = Math.max(1, this.harmonyStatus.totalSteps || this.playhead.total || 1);
+    const stepSize = fine ? 1 : this.getBeatStepLength();
+    const delta = direction * stepSize;
+    this.editCursorStep = ((this.editCursorStep + delta) % totalSteps + totalSteps) % totalSteps;
+    this.syncPlaybackToCursor();
+    this.queueRender();
   }
 
   lengthIdForHold(duration) {
@@ -966,12 +1011,13 @@ class AppInterface {
     const patternWidth = Math.min(HARMONY_VIEW_COLUMNS, available);
     const baseGradient = gradient(genreGradient(palette.flowGradient, status.state.genre), patternWidth);
     const totalSteps = Math.max(1, harmony?.totalSteps || this.playhead.total || 1);
-    const startStep = this.getHarmonyViewStart(totalSteps);
+    const startStep = this.getHarmonyViewStart(totalSteps, patternWidth);
     const columnSteps = new Array(patternWidth).fill(null).map((_, column) => {
       const stepIndex = (startStep + column) % totalSteps;
       return [stepIndex];
     });
-    const activeStep = (startStep + Math.min(HARMONY_PLAYHEAD_COLUMN, patternWidth - 1)) % totalSteps;
+    const centerColumn = this.getPlayheadColumn(patternWidth);
+    const activeStep = (startStep + centerColumn) % totalSteps;
 
     const rows = [];
     const timelineRow = this.buildHarmonyTimelineRow(patternWidth, totalSteps, startStep);
@@ -1055,9 +1101,27 @@ class AppInterface {
     this.queueRender();
   }
 
-  getHarmonyViewStart(totalSteps) {
-    const normalizedStep = ((this.playhead.step % totalSteps) + totalSteps) % totalSteps;
-    return (normalizedStep - HARMONY_PLAYHEAD_COLUMN + totalSteps * 4) % totalSteps;
+  getBeatStepLength() {
+    const stepsPerMeasure = this.getHarmonyStepsPerMeasure();
+    const timeSignature = this.parseTimeSignature(this.harmonyStatus?.timeSignature || this.engine.getState().timeSignature || '4/4');
+    const beatsPerMeasure = Math.max(1, timeSignature.numerator);
+    return Math.max(1, Math.round(stepsPerMeasure / beatsPerMeasure));
+  }
+
+  getPlayheadColumn(width) {
+    if (width <= 0) {
+      return 0;
+    }
+    const half = Math.max(0, Math.floor(width / 2));
+    const offset = Math.min(half, HARMONY_PLAYHEAD_OFFSET);
+    return Math.max(0, Math.min(width - 1, half - offset));
+  }
+
+  getHarmonyViewStart(totalSteps, width = HARMONY_VIEW_COLUMNS) {
+    const base = this.isPaused ? this.editCursorStep : this.playhead.step;
+    const normalizedStep = ((base % totalSteps) + totalSteps) % totalSteps;
+    const centerColumn = this.getPlayheadColumn(width);
+    return (normalizedStep - centerColumn + totalSteps * 4) % totalSteps;
   }
 
   getEditableStepIndices() {
@@ -1065,8 +1129,9 @@ class AppInterface {
       return [];
     }
     const totalSteps = Math.max(1, this.harmonyStatus.totalSteps || this.playhead.total || 1);
-    const start = this.getHarmonyViewStart(totalSteps);
-    const target = (start + HARMONY_PLAYHEAD_COLUMN) % totalSteps;
+    const target = this.isPaused
+      ? ((this.editCursorStep % totalSteps) + totalSteps) % totalSteps
+      : ((this.playhead.step % totalSteps) + totalSteps) % totalSteps;
     return [target];
   }
 
@@ -1076,11 +1141,17 @@ class AppInterface {
       return ' '.repeat(width);
     }
     const total = steps.length;
-    const colorSet = CHANNEL_VIS_COLORS[channelInfo.id] || CHANNEL_VIS_COLORS[channelInfo.channel] || {
-      active: grad[0] || '#ffffff',
-      sustain: grad[0] || '#ffffff',
-      muted: palette.inactive,
-    };
+    const colorKey = channelInfo.id || (channelInfo.type === 'noise' ? 'noise' : null);
+    let colorSet = colorKey ? CHANNEL_VIS_COLORS[colorKey] : null;
+    if (!colorSet) {
+      colorSet = channelInfo.type === 'noise'
+        ? CHANNEL_VIS_COLORS.noise
+        : {
+            active: grad[0] || '#ffffff',
+            sustain: grad[0] || '#ffffff',
+            muted: palette.inactive,
+          };
+    }
     const chars = [];
     for (let index = 0; index < width; index += 1) {
       const mappedSteps = Array.isArray(columnSteps[index]) && columnSteps[index].length
@@ -1125,6 +1196,7 @@ class AppInterface {
       }
       if (char === ' ' && isActiveColumn) {
         char = '|';
+        color = PLAYHEAD_COLOR;
       }
       const finalColor = muted ? blend(color, palette.inactive, 0.45) : color;
       chars.push(colorize(finalColor, char));
@@ -1179,7 +1251,7 @@ class AppInterface {
     const beatsPerMeasure = Math.max(1, timeSignature.numerator);
     const beatLength = Math.max(1, Math.round(stepsPerMeasure / beatsPerMeasure));
     const chars = [];
-    const playheadColumn = Math.min(HARMONY_PLAYHEAD_COLUMN, width - 1);
+    const playheadColumn = this.getPlayheadColumn(width);
     for (let column = 0; column < width; column += 1) {
       const stepIndex = (startStep + column) % totalSteps;
       const positionInMeasure = stepIndex % stepsPerMeasure;
@@ -1265,13 +1337,15 @@ class AppInterface {
       const timeSignature = this.parseTimeSignature(this.harmonyStatus.timeSignature || status.state.timeSignature || '4/4');
       const beatsPerMeasure = Math.max(1, timeSignature.numerator);
       const beatLength = Math.max(1, Math.round(stepsPerMeasure / beatsPerMeasure));
-      const normalizedStep = ((this.playhead.step % totalSteps) + totalSteps) % totalSteps;
+      const baseStep = this.isPaused ? this.editCursorStep : this.playhead.step;
+      const normalizedStep = ((baseStep % totalSteps) + totalSteps) % totalSteps;
       const bar = Math.floor(normalizedStep / stepsPerMeasure) + 1;
       const stepInMeasure = normalizedStep % stepsPerMeasure;
       const beat = Math.floor(stepInMeasure / beatLength) + 1;
       const subdivision = stepInMeasure % beatLength;
       const beatDisplay = `${beat}${subdivision > 0 ? `.${subdivision}` : ''}`;
-      playheadInfo = colorize(palette.paramValue, `Step ${normalizedStep + 1}/${totalSteps} • Bar ${bar}, Beat ${beatDisplay}`);
+      const modeLabel = this.isPaused ? '⏸ Paused' : '▶ Playing';
+      playheadInfo = `${colorize(palette.paramValue, `Step ${normalizedStep + 1}/${totalSteps}`)}    ${colorize(palette.paramValue, `Bar ${bar}, Beat ${beatDisplay}`)}    ${colorize(this.isPaused ? palette.warning : palette.paramActive, modeLabel)}`;
     }
     const harmonyInfo = this.mode === 'harmony' && this.harmonyStatus?.isActive
       ? (() => {
@@ -1530,6 +1604,9 @@ class AppInterface {
           this.cancelNoteQueue();
         }
         break;
+      case 'space':
+        this.togglePause();
+        break;
       case 'u':
         this.blankHarmonyStep();
         break;
@@ -1539,6 +1616,16 @@ class AppInterface {
       case 'n':
         if (this.noteQueue.isActive) {
           this.cycleNoteLength(Boolean(key.shift));
+        }
+        break;
+      case 'left':
+        if (this.isPaused) {
+          this.moveEditCursor(-1, Boolean(key.shift));
+        }
+        break;
+      case 'right':
+        if (this.isPaused) {
+          this.moveEditCursor(1, Boolean(key.shift));
         }
         break;
       case '[':
@@ -1624,6 +1711,9 @@ class AppInterface {
   }
 
   exitHarmonyMode() {
+    if (this.isPaused) {
+      this.togglePause();
+    }
     this.engine.exitHarmonyMode();
     this.harmonyStatus = this.engine.getHarmonyStatus();
     this.clearQueueState();

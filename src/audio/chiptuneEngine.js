@@ -490,6 +490,7 @@ class ChiptuneEngine extends EventEmitter {
     this.loopHistory = [];
     this.playback = null;
     this.active = false;
+    this.paused = false;
     this.readable = null;
     this.speaker = null;
     this.stepSamplesTarget = this.samplesPerStep;
@@ -677,6 +678,7 @@ class ChiptuneEngine extends EventEmitter {
       return;
     }
     this.active = true;
+    this.paused = false;
     this.readable = new ChiptuneReadable(this);
     if (Speaker) {
       this.speaker = new Speaker({
@@ -698,6 +700,7 @@ class ChiptuneEngine extends EventEmitter {
       return;
     }
     this.active = false;
+    this.paused = false;
     if (this.readable) {
       this.readable.unpipe();
       this.readable.destroy();
@@ -709,6 +712,35 @@ class ChiptuneEngine extends EventEmitter {
     }
     this.resetFilter();
     this.emit('stop');
+  }
+
+  pause() {
+    if (!this.active || this.paused) {
+      return;
+    }
+    this.paused = true;
+    this.active = false;
+    if (this.readable) {
+      this.readable.unpipe();
+      this.readable.destroy();
+      this.readable = null;
+    }
+    if (this.speaker) {
+      this.speaker.end();
+      this.speaker = null;
+    }
+    this.emit('pause', { step: this.stepIndex });
+  }
+
+  resume() {
+    if (!this.paused) {
+      if (!this.active) {
+        this.start();
+      }
+      return;
+    }
+    this.start();
+    this.emit('resume', { step: this.stepIndex });
   }
 
   nextSample() {
