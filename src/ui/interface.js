@@ -79,6 +79,7 @@ const CONTROL_LAYOUT = [
     { key: 'W', label: 'Swing' },
   ],
   [
+    { key: 'H', label: 'Harmony' },
     { key: '3', label: 'Time' },
     { key: '4', label: 'Time' },
     { key: 'B', label: 'Buffer' },
@@ -181,7 +182,7 @@ class AppInterface {
   }
 
   registerStateChange(state) {
-    const tracked = ['genre', 'key', 'scale', 'timeSignature', 'tempo', 'loopLength', 'swing'];
+    const tracked = ['genre', 'key', 'scale', 'timeSignature', 'tempo', 'loopLength', 'swing', 'harmonyMode'];
     tracked.forEach((key) => {
       if (this.displayState[key] !== state[key]) {
         this.paramHighlights[key] = Date.now();
@@ -261,7 +262,7 @@ class AppInterface {
     lines.push(this.wrapRow(sectionTitle, width));
     lines.push(this.drawBorder('section', 'PARAMETERS', width));
 
-    const parameterRows = this.renderParameterRows(status, width, variant, isBufferMode ? 'BUFFER' : 'LIVE');
+    const parameterRows = this.renderParameterRows(status, width, variant);
     parameterRows.forEach((row) => lines.push(this.wrapRow(row, width)));
 
     lines.push(this.drawBorder('section', isBufferMode ? 'BUFFER OVERVIEW' : 'MUSIC FLOW', width));
@@ -312,7 +313,7 @@ class AppInterface {
     return `${colorize(palette.border, '│')}${padded}${colorize(palette.border, '│')}`;
   }
 
-  renderParameterRows(status, width, variant, modeLabel) {
+  renderParameterRows(status, width, variant) {
     const state = status.state;
     const row1 = [
       this.formatParam('Genre', state.genre, 'genre'),
@@ -324,7 +325,7 @@ class AppInterface {
       this.formatParam('Tempo', `${state.tempo} BPM`, 'tempo'),
       this.formatParam('Loop', `${state.loopLength} bars`, 'loopLength'),
       this.formatParam('Swing', state.swing ? 'ON' : 'OFF', 'swing'),
-      this.formatParam('Mode', modeLabel, 'mode'),
+      this.formatParam('Harmony', state.harmonyMode === 'drone' ? 'DRONE' : 'PROG', 'harmonyMode'),
     ];
     const innerWidth = width - 2;
     const segmentCount = row1.length;
@@ -592,6 +593,9 @@ class AppInterface {
       case 'w':
         this.engine.setState({ swing: !state.swing });
         break;
+      case 'h':
+        this.toggleHarmonyMode();
+        break;
       case '3':
         this.engine.setState({ timeSignature: '3/4' });
         break;
@@ -620,6 +624,22 @@ class AppInterface {
     return list[(index + delta + list.length) % list.length];
   }
 
+  toggleHarmonyMode() {
+    const state = this.engine.getState();
+    const next = state.harmonyMode === 'drone' ? 'progression' : 'drone';
+    this.engine.setState({ harmonyMode: next });
+  }
+
+  normalizeState(state) {
+    if (!state) {
+      return { harmonyMode: 'progression' };
+    }
+    if (state.harmonyMode) {
+      return state;
+    }
+    return { ...state, harmonyMode: 'progression' };
+  }
+
   handleBufferInput(key) {
     const loops = this.engine.getStatus().loopHistory;
     if (key.name === 'escape' || key.name === 'q') {
@@ -636,7 +656,8 @@ class AppInterface {
     } else if (key.name === 'return') {
       const selected = loops[this.bufferSelection];
       if (selected) {
-        this.engine.setState(selected.state, { seeds: selected.seeds, force: true });
+        const nextState = this.normalizeState(selected.state);
+        this.engine.setState(nextState, { seeds: selected.seeds, force: true });
         this.bufferMessage = `Loaded loop from buffer (${selected.state.genre})`;
         this.currentLoopName = `${selected.state.genre}_${Math.round(selected.duration)}s`;
         this.mode = 'live';
@@ -821,7 +842,8 @@ class AppInterface {
     } else if (key.name === 'return') {
       const selected = this.loopList[this.loadDialog.index];
       if (selected) {
-        this.engine.setState(selected.state, { immediate: true, seeds: selected.seeds, force: true });
+        const nextState = this.normalizeState(selected.state);
+        this.engine.setState(nextState, { immediate: true, seeds: selected.seeds, force: true });
         this.mode = 'live';
         this.currentLoopName = selected.name || selected.file;
         this.bufferMessage = `Loaded loop ${this.currentLoopName}`;
@@ -847,7 +869,8 @@ class AppInterface {
       return;
     }
     if (key.name === 'y' || key.name === 'return') {
-      this.engine.setState(this.restorePrompt.state || {}, {
+      const nextState = this.normalizeState(this.restorePrompt.state);
+      this.engine.setState(nextState, {
         immediate: true,
         seeds: this.restorePrompt.seeds,
         force: true,
@@ -897,7 +920,8 @@ class AppInterface {
     } else if (key.name === 'return') {
       this.stopPreview();
       if (loop) {
-        this.engine.setState(loop.state, { seeds: loop.seeds, force: true });
+        const nextState = this.normalizeState(loop.state);
+        this.engine.setState(nextState, { seeds: loop.seeds, force: true });
         this.currentLoopName = `${loop.state.genre}_${Math.round(loop.duration)}s`;
         this.bufferMessage = `Loaded loop from preview (${loop.state.genre})`;
         this.mode = 'live';

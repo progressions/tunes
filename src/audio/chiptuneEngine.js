@@ -34,6 +34,7 @@ const DEFAULT_STATE = {
   loopLength: 8,
   swing: false,
   timeSignature: '4/4',
+  harmonyMode: 'progression',
 };
 
 const DUTY_CYCLES = [0.125, 0.25, 0.5, 0.75];
@@ -116,8 +117,9 @@ class PatternGenerator {
     const { progression } = shapeFromGenre(this.state.genre);
     const pattern = this.random.pick(progression) || ['I', 'V', 'vi', 'IV'];
     const chords = [];
+    const staticDegree = pattern[0];
     for (let i = 0; i < totalMeasures; i += 1) {
-      const degree = pattern[i % pattern.length];
+      const degree = this.state.harmonyMode === 'drone' ? staticDegree : pattern[i % pattern.length];
       chords.push(resolveChord(degree, this.state));
     }
     return chords;
