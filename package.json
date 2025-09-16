@@ -1,0 +1,16 @@
+{
+  "name": "tunes",
+  "version": "0.1.0",
+  "description": "CLI chiptune procedural music generator",
+  "bin": {
+    "tunes": "./src/index.js"
+  },
+  "main": "src/index.js",
+  "type": "commonjs",
+  "scripts": {
+    "start": "node src/index.js"
+  },
+  "dependencies": {
+    "speaker": "^0.5.5"
+  }
+}

@@ -1,0 +1,7 @@
+node_modules/
+loops/*
+themes/*
+sessions/*
+!loops/.gitkeep
+!themes/.gitkeep
+!sessions/.gitkeep
