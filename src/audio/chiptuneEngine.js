@@ -22,6 +22,8 @@ const CHANNELS = 1;
 const BIT_DEPTH = 16;
 const MAX_BUFFER_SECONDS = 60 * 10;
 const LOOP_BUFFER_HISTORY = 24;
+const TRANSITION_FADE_SECONDS = 0.15;
+const FADE_SAMPLES = Math.max(1, Math.floor(SAMPLE_RATE * TRANSITION_FADE_SECONDS));
 
 const DEFAULT_STATE = {
   tempo: 120,
