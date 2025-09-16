@@ -470,14 +470,46 @@ class ChiptuneEngine extends EventEmitter {
     playback.triangle.setStep(playback.stepIndex);
     playback.noise.setStep(playback.stepIndex);
     playback.stepSamplesTarget = this.computeStepLength(playback);
+    playback.levels = this.computeLevels(playback);
     if (emit && playback === this.currentPlayback) {
       this.stepIndex = playback.stepIndex;
       this.stepSamplesTarget = playback.stepSamplesTarget;
       this.emit('step', {
         step: playback.stepIndex,
         totalSteps: playback.pattern.totalSteps,
+        levels: playback.levels,
       });
     }
+  }
+
+  computeLevels(playback) {
+    const getPulseLevel = (pattern, index) => {
+      const state = pattern[index];
+      if (!state || state.midi == null) {
+        return 0;
+      }
+      return clamp(state.velocity ?? 0.5, 0, 1);
+    };
+    const getTriangleLevel = (pattern, index) => {
+      const state = pattern[index];
+      if (!state || state.midi == null) {
+        return 0;
+      }
+      return clamp((state.velocity ?? 0.7) * 0.8, 0, 1);
+    };
+    const getNoiseLevel = (pattern, index) => {
+      const state = pattern[index];
+      if (!state || !state.active) {
+        return 0;
+      }
+      return clamp(state.amplitude ?? 0.5, 0, 1);
+    };
+    return {
+      pulse1: getPulseLevel(playback.pattern.pulse1 || [], playback.stepIndex),
+      pulse2: getPulseLevel(playback.pattern.pulse2 || [], playback.stepIndex),
+      triangle: getTriangleLevel(playback.pattern.triangle || [], playback.stepIndex),
+      noise: getNoiseLevel(playback.pattern.noise || [], playback.stepIndex),
+    };
   }
 
   samplePlayback(playback) {
@@ -674,6 +706,7 @@ class ChiptuneEngine extends EventEmitter {
       seeds: this.seeds,
       loopHistory: this.loopHistory,
       sampleRate: this.sampleRate,
+      levels: this.currentPlayback ? this.currentPlayback.levels : null,
     };
   }
 

@@ -17,6 +17,18 @@ const {
   saveLastSession,
   loadLastSession,
 } = require('../storage/loopManager');
+const {
+  palette,
+  colorize,
+  gradient,
+  genreGradient,
+  centerText,
+  padText,
+  padAnsi,
+  visibleLength,
+  blend,
+  clamp,
+} = require('./theme');
 
 const TEMPO_STEPS = [60, 72, 84, 96, 108, 120, 132, 144];
 const KEYS = ['C', 'D', 'E', 'F', 'G', 'A', 'B'];
@@ -24,11 +36,57 @@ const LOOP_LENGTHS = [4, 8, 16];
 const SCALES = ['major', 'minor', 'blues'];
 const GENRES = ['soft', 'rock', 'bossa'];
 
-function cycle(list, current, direction) {
-  const index = list.indexOf(current);
-  const nextIndex = (index + direction + list.length) % list.length;
-  return list[nextIndex];
-}
+const CHANNEL_NAMES = {
+  pulse1: 'Ch1',
+  pulse2: 'Ch2',
+  triangle: 'Ch3',
+  noise: 'Ch4',
+};
+
+const FLOW_CHARSETS = {
+  pulse1: (value) => {
+    if (value > 0.72) return '∿';
+    if (value > 0.45) return '~';
+    if (value > 0.2) return '=';
+    return ' ';
+  },
+  pulse2: (value) => {
+    if (value > 0.65) return '~';
+    if (value > 0.35) return '≈';
+    if (value > 0.15) return '-';
+    return ' ';
+  },
+  triangle: (value) => {
+    const blocks = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+    const index = Math.min(blocks.length - 1, Math.floor(value * (blocks.length - 1)));
+    return blocks[index];
+  },
+  noise: (value) => {
+    if (value > 0.7) return '▓';
+    if (value > 0.45) return '▒';
+    if (value > 0.25) return '░';
+    return ' ';
+  },
+};
+
+const CONTROL_LAYOUT = [
+  [
+    { key: 'T', label: 'Tempo' },
+    { key: 'G', label: 'Genre' },
+    { key: 'K', label: 'Key' },
+    { key: 'S', label: 'Scale' },
+    { key: 'L', label: 'Loop' },
+    { key: 'W', label: 'Swing' },
+  ],
+  [
+    { key: '3', label: 'Time' },
+    { key: '4', label: 'Time' },
+    { key: 'B', label: 'Buffer' },
+    { key: 'Ctrl+S', label: 'Save' },
+    { key: 'Ctrl+L', label: 'Load' },
+    { key: 'Q', label: 'Quit' },
+  ],
+];
 
 class AppInterface {
   constructor() {
@@ -49,6 +107,16 @@ class AppInterface {
     this.currentLoopName = 'live';
     this.restorePrompt = null;
     this.engineStarted = false;
+    this.displayState = this.engine.getState();
+    this.paramHighlights = {};
+    this.flowHistory = {
+      pulse1: [],
+      pulse2: [],
+      triangle: [],
+      noise: [],
+    };
+    this.maxFlowSamples = 400;
+    this.lastLevels = null;
   }
 
   async start() {
@@ -98,10 +166,39 @@ class AppInterface {
   }
 
   bindEngineEvents() {
-    this.engine.on('state', () => this.queueRender());
-    this.engine.on('step', () => this.queueRender());
+    this.engine.on('state', (state) => {
+      this.registerStateChange(state);
+      this.queueRender();
+    });
+    this.engine.on('step', (payload) => {
+      if (payload?.levels) {
+        this.recordLevels(payload.levels);
+      }
+      this.queueRender();
+    });
     this.engine.on('pattern', () => this.queueRender());
     this.engine.on('loopGenerated', () => this.queueRender());
+  }
+
+  registerStateChange(state) {
+    const tracked = ['genre', 'key', 'scale', 'timeSignature', 'tempo', 'loopLength', 'swing'];
+    tracked.forEach((key) => {
+      if (this.displayState[key] !== state[key]) {
+        this.paramHighlights[key] = Date.now();
+      }
+    });
+    this.displayState = state;
+  }
+
+  recordLevels(levels) {
+    this.lastLevels = levels;
+    Object.keys(this.flowHistory).forEach((channel) => {
+      const history = this.flowHistory[channel];
+      history.push(clamp(levels[channel] ?? 0, 0, 1));
+      if (history.length > this.maxFlowSamples) {
+        history.shift();
+      }
+    });
   }
 
   queueRender() {
@@ -115,7 +212,7 @@ class AppInterface {
       }
       this.needsRender = false;
       this.render();
-    }, 100);
+    }, 80);
   }
 
   beginLiveMode() {
@@ -129,159 +226,339 @@ class AppInterface {
     }
   }
 
+  detectVariant(width, height) {
+    if (width >= 120 && height >= 38) {
+      return 'large';
+    }
+    if (width >= 100 && height >= 30) {
+      return 'medium';
+    }
+    return 'small';
+  }
+
   render() {
-    const state = this.engine.getStatus();
-    const now = Date.now();
-    if (now - this.lastRender < 50 && !this.needsRender) {
-      return;
-    }
-    this.lastRender = now;
+    const status = this.engine.getStatus();
+    const width = Math.max(80, Math.min(process.stdout.columns || 100, 160));
+    const height = Math.max(24, (process.stdout.rows || 30));
+    const variant = this.detectVariant(width, height);
+
+    const mainLines = this.renderMainScreen(status, width, height, variant);
+    const overlayLines = this.renderOverlay(status, width, height, variant);
+    const lines = overlayLines || mainLines;
+    const output = lines.slice(0, height).join('\n');
     process.stdout.write('\u001b[2J\u001b[0f');
-    if (this.mode === 'live') {
-      this.renderLive(state);
-    } else if (this.mode === 'buffer' || this.mode === 'buffer-preview') {
-      this.renderBuffer(state);
-    } else if (this.mode === 'save') {
-      this.renderSaveDialog(state);
-    } else if (this.mode === 'load') {
-      this.renderLoadDialog(state);
-    } else if (this.mode === 'restore') {
-      this.renderRestorePrompt();
-    }
+    process.stdout.write(output);
   }
 
-  renderLive(status) {
-    const { state, loopHistory } = status;
-    const header = `┌─ LIVE GENERATION MODE ─ [Buffer: ${this.bufferLength(loopHistory)}] ─ [B] Buffer Mode ─┐`;
-    const line1 = `│ Genre: ${state.genre} | Key: ${state.key} ${state.scale} | ${state.timeSignature}`.padEnd(78, ' ') + '│';
-    const currentLoop = this.currentLoopName || 'live';
-    const line2 = `│ Tempo: ${state.tempo} BPM | Loop: ${state.loopLength} bars | Swing: ${state.swing ? 'ON' : 'OFF'} | Current: ${currentLoop}`.padEnd(78, ' ') + '│';
-    const line3 = '│ [Ctrl+S] Save Loop [Ctrl+L] Load Loop [Q] Quit'.padEnd(78, ' ') + '│';
-    process.stdout.write(`${header}\n${line1}\n${line2}\n${line3}\n`);
-    process.stdout.write('├────────────────────────────────────────────────────────────────────────────┤\n');
-    process.stdout.write('│ Recent Captured Loops                                                      │\n');
-    const lines = loopHistory.slice(0, 6);
-    let rowsPrinted = 0;
-    if (lines.length === 0) {
-      process.stdout.write('│  No loops captured yet. Press [B] after generating to review.            │\n');
-      rowsPrinted += 1;
+  renderMainScreen(status, width, height, variant) {
+    const lines = [];
+    const isBufferMode = this.mode === 'buffer' || this.mode === 'buffer-preview';
+    const headerTitle = this.drawBorder('top', 'CHIPTUNE GENERATOR', width);
+    const sessionText = isBufferMode ? '⏯️ Buffer Playback Mode ⏯️' : '🎵 Live Session Active 🎵';
+    const sectionTitle = isBufferMode ? colorize(palette.subtitle, centerText(sessionText, width - 2)) : colorize(palette.subtitle, centerText(sessionText, width - 2));
+
+    lines.push(headerTitle);
+    lines.push(this.wrapRow(sectionTitle, width));
+    lines.push(this.drawBorder('section', 'PARAMETERS', width));
+
+    const parameterRows = this.renderParameterRows(status, width, variant, isBufferMode ? 'BUFFER' : 'LIVE');
+    parameterRows.forEach((row) => lines.push(this.wrapRow(row, width)));
+
+    lines.push(this.drawBorder('section', isBufferMode ? 'BUFFER OVERVIEW' : 'MUSIC FLOW', width));
+
+    const flowRows = isBufferMode
+      ? this.renderBufferRows(status, width, variant)
+      : this.renderFlowRows(status, width, variant);
+    flowRows.forEach((row) => lines.push(this.wrapRow(row, width)));
+
+    lines.push(this.drawBorder('section', 'STATUS', width));
+    const statusRows = this.renderStatusRows(status, width, variant);
+    statusRows.forEach((row) => lines.push(this.wrapRow(row, width)));
+
+    lines.push(this.drawBorder('section', 'CONTROLS', width));
+    const controlRows = this.renderControlRows(width, variant);
+    controlRows.forEach((row) => lines.push(this.wrapRow(row, width)));
+
+    lines.push(this.drawBorder('bottom', '', width));
+
+    while (lines.length < height) {
+      lines.push(' '.repeat(width));
     }
-    lines.forEach((loop, index) => {
-      const activeMarker = index === this.bufferSelection && this.mode === 'buffer' ? '>' : ' ';
-      const name = loop.state?.genre || 'loop';
-      const display = `${name} ${loop.duration.toFixed(1)}s ${loop.state?.tempo || ''} BPM`;
-      process.stdout.write(`│  ${activeMarker} ${display.padEnd(68)}│\n`);
-      rowsPrinted += 1;
+
+    return lines;
+  }
+
+  drawBorder(type, title, width) {
+    const innerWidth = width - 2;
+    const leftChar = type === 'top' ? '┌' : type === 'bottom' ? '└' : '├';
+    const rightChar = type === 'top' ? '┐' : type === 'bottom' ? '┘' : '┤';
+    if (!title) {
+      const line = colorize(palette.border, '─'.repeat(innerWidth));
+      return `${colorize(palette.border, leftChar)}${line}${colorize(palette.border, rightChar)}`;
+    }
+    const accent = colorize(palette.title, ` ${title} `);
+    const accentLength = visibleLength(accent);
+    const fillerLength = Math.max(0, innerWidth - accentLength);
+    const leftFill = Math.floor(fillerLength / 2);
+    const rightFill = fillerLength - leftFill;
+    const leftSegment = colorize(palette.border, '─'.repeat(leftFill));
+    const rightSegment = colorize(palette.border, '─'.repeat(rightFill));
+    return `${colorize(palette.border, leftChar)}${leftSegment}${accent}${rightSegment}${colorize(palette.border, rightChar)}`;
+  }
+
+  wrapRow(content, width) {
+    const innerWidth = width - 2;
+    const padded = padAnsi(content, innerWidth);
+    return `${colorize(palette.border, '│')}${padded}${colorize(palette.border, '│')}`;
+  }
+
+  renderParameterRows(status, width, variant, modeLabel) {
+    const state = status.state;
+    const row1 = [
+      this.formatParam('Genre', state.genre, 'genre'),
+      this.formatParam('Key', `${state.key} ${state.scale}`, 'key'),
+      this.formatParam('Scale', state.scale, 'scale'),
+      this.formatParam('Time', state.timeSignature, 'timeSignature'),
+    ];
+    const row2 = [
+      this.formatParam('Tempo', `${state.tempo} BPM`, 'tempo'),
+      this.formatParam('Loop', `${state.loopLength} bars`, 'loopLength'),
+      this.formatParam('Swing', state.swing ? 'ON' : 'OFF', 'swing'),
+      this.formatParam('Mode', modeLabel, 'mode'),
+    ];
+    const innerWidth = width - 2;
+    const segmentCount = row1.length;
+    const segmentWidth = Math.floor(innerWidth / segmentCount);
+    const renderRow = (parts) => parts
+      .map((part, index) => padAnsi(part, index === segmentCount - 1 ? innerWidth - segmentWidth * (segmentCount - 1) : segmentWidth))
+      .join('');
+    return [renderRow(row1), renderRow(row2)];
+  }
+
+  formatParam(label, value, key) {
+    const labelText = colorize(palette.paramLabel, `${label}:`);
+    let valueColor = palette.paramValue;
+    if (key && this.paramHighlights[key]) {
+      const elapsed = Date.now() - this.paramHighlights[key];
+      if (elapsed < 600) {
+        valueColor = palette.paramChanged;
+      } else if (elapsed > 1500) {
+        delete this.paramHighlights[key];
+      }
+    }
+    const valueText = colorize(valueColor, ` ${value}`);
+    return `${labelText}${valueText}`;
+  }
+
+  renderFlowRows(status, width, variant) {
+    const innerWidth = width - 2;
+    const labelWidth = 6;
+    const flowWidth = Math.max(10, innerWidth - labelWidth);
+    const baseGradient = gradient(genreGradient(palette.flowGradient, status.state.genre), flowWidth);
+    return Object.keys(CHANNEL_NAMES).map((channel) => {
+      const label = colorize(palette.subtitle, padText(`${CHANNEL_NAMES[channel]} `, labelWidth));
+      const flowLine = this.buildFlowLine(channel, flowWidth, baseGradient);
+      return `${label}${flowLine}`;
     });
-    for (let i = rowsPrinted; i < 6; i += 1) {
-      process.stdout.write('│                                                                          │\n');
-    }
-    process.stdout.write('└────────────────────────────────────────────────────────────────────────────┘\n');
-    if (this.bufferMessage) {
-      process.stdout.write(`${this.bufferMessage}\n`);
-    }
   }
 
-  renderBuffer(status) {
+  buildFlowLine(channel, width, grad) {
+    const history = this.flowHistory[channel];
+    const values = history.slice(Math.max(0, history.length - width));
+    const paddedValues = values.length < width
+      ? new Array(width - values.length).fill(0).concat(values)
+      : values;
+    const gradientColors = grad;
+    const chars = paddedValues.map((value, index) => {
+      const char = FLOW_CHARSETS[channel](value);
+      const color = blend(gradientColors[index], '#ffffff', value * 0.25);
+      return colorize(color, char);
+    });
+    return chars.join('');
+  }
+
+  renderBufferRows(status, width, variant) {
+    const innerWidth = width - 2;
     const loops = status.loopHistory;
-    const header = '┌─ BUFFER PLAYBACK MODE ─ [Esc] Live ─ [Enter] Load ─ [P] Preview ─ [X] Export ─┐';
-    process.stdout.write(`${header}\n`);
-    const entries = loops.slice(0, 12);
-    entries.forEach((loop, index) => {
-      const pointer = index === this.bufferSelection ? '>' : ' ';
-      const display = `${loop.state.genre} | ${loop.state.key} ${loop.state.scale} | ${loop.state.tempo} BPM | ${loop.duration.toFixed(2)}s`;
-      process.stdout.write(`│ ${pointer} ${display.padEnd(70)}│\n`);
-    });
-    for (let i = entries.length; i < 12; i += 1) {
-      process.stdout.write('│                                                                          │\n');
-    }
-    process.stdout.write('└────────────────────────────────────────────────────────────────────────────┘\n');
+    const visibleCount = Math.min(variant === 'large' ? 10 : variant === 'medium' ? 8 : 6, loops.length || 1);
+    const lines = [];
     if (loops.length === 0) {
-      process.stdout.write('No loops captured yet. Return to live mode to generate music.\n');
+      const message = colorize(palette.muted, centerText('No loops captured yet. Return to live mode to generate music.', innerWidth));
+      lines.push(message);
+      while (lines.length < 4) {
+        lines.push(' '.repeat(innerWidth));
+      }
+      return lines;
+    }
+    for (let i = 0; i < visibleCount; i += 1) {
+      const loop = loops[i];
+      const isSelected = i === this.bufferSelection;
+      const pointer = isSelected ? colorize(palette.paramActive, '➤ ') : '  ';
+      const info = `${loop.state.genre.padEnd(6)} | ${loop.state.key} ${loop.state.scale} | ${String(loop.state.tempo).padStart(3)} BPM | ${loop.duration.toFixed(2)}s`;
+      const coloredInfo = isSelected ? colorize(palette.paramValue, info) : colorize(palette.text, info);
+      lines.push(padAnsi(`${pointer}${coloredInfo}`, innerWidth));
+    }
+    while (lines.length < 4) {
+      lines.push(' '.repeat(innerWidth));
+    }
+    return lines;
+  }
+
+  renderStatusRows(status, width, variant) {
+    const innerWidth = width - 2;
+    const bufferDuration = this.bufferLength(status.loopHistory);
+    const timestamp = new Date().toISOString().replace(/[-:]/g, '').slice(0, 15);
+    const session = colorize(palette.muted, `Session: ${timestamp}`);
+    const buffer = colorize(palette.recording, `Buffer: ${bufferDuration}`);
+    const message = this.bufferMessage ? colorize(palette.paramChanged, this.bufferMessage) : '';
+    const firstLine = padAnsi(`${buffer}    ${session}`, innerWidth);
+    const secondLine = padAnsi(message, innerWidth);
+    return [firstLine, secondLine];
+  }
+
+  renderControlRows(width, variant) {
+    const innerWidth = width - 2;
+    const rows = CONTROL_LAYOUT.map((row) => {
+      const segments = row.map((item) => this.renderControl(item.key, item.label));
+      const joined = segments.join('  ');
+      return padAnsi(joined, innerWidth, 'center');
+    });
+    return rows;
+  }
+
+  renderControl(key, label) {
+    const open = colorize(palette.keyBracket, '[');
+    const close = colorize(palette.keyBracket, ']');
+    const keyText = colorize(palette.keyHighlight, key);
+    const labelText = colorize(palette.keyDesc, ` ${label}`);
+    return `${open}${keyText}${close}${labelText}`;
+  }
+
+  renderOverlay(status, width, height, variant) {
+    if (['save', 'load', 'restore'].includes(this.mode)) {
+      const titleMap = {
+        save: 'Save Current Loop',
+        load: 'Load Saved Loop',
+        restore: 'Restore Previous Session',
+      };
+      const body = this.mode === 'save'
+        ? this.renderSaveOverlay(width, variant)
+        : this.mode === 'load'
+          ? this.renderLoadOverlay(width, variant)
+          : this.renderRestoreOverlay(width, variant);
+      return this.renderPanel(titleMap[this.mode], body, width, height);
     }
     if (this.mode === 'buffer-preview') {
-      process.stdout.write('Preview: [Space] Stop [Enter] Load [Esc] Cancel\n');
+      const body = [colorize(palette.text, 'Previewing loop. [Space] stop, [Enter] load, [Esc] cancel')];
+      return this.renderPanel('Previewing Loop', body, width, height);
     }
-    if (this.bufferMessage) {
-      process.stdout.write(`${this.bufferMessage}\n`);
-    }
+    return null;
   }
 
-  renderSaveDialog(status) {
-    const { state } = status;
-    const name = this.saveDialog?.name || '';
-    process.stdout.write('┌─ SAVE CURRENT LOOP ───────────────────────────────────────────────────────┐\n');
-    process.stdout.write((`│ Genre: ${state.genre} | Key: ${state.key} ${state.scale} | ${state.timeSignature}`).padEnd(78, ' ') + '│\n');
-    process.stdout.write((`│ Tempo: ${state.tempo} BPM | Loop: ${state.loopLength} bars | Swing: ${state.swing ? 'ON' : 'OFF'}`).padEnd(78, ' ') + '│\n');
-    process.stdout.write('├────────────────────────────────────────────────────────────────────────────┤\n');
-    process.stdout.write((`│ Loop Name: [${name.padEnd(48)}]`).padEnd(78, ' ') + '│\n');
-    process.stdout.write('│'.padEnd(78, ' ') + '│\n');
-    process.stdout.write('│ [Enter] Save [Esc] Cancel'.padEnd(78, ' ') + '│\n');
-    process.stdout.write('└────────────────────────────────────────────────────────────────────────────┘\n');
-  }
+  renderPanel(title, contentLines, width, height) {
+    const panelWidth = Math.min(width - 8, Math.max(60, Math.floor(width * 0.75)));
+    const innerWidth = panelWidth - 2;
+    const leftPad = Math.floor((width - panelWidth) / 2);
+    const panel = [];
 
-  renderRestorePrompt() {
-    process.stdout.write('┌─ RESTORE LAST SESSION ────────────────────────────────────────────────────┐\n');
-    if (this.restorePrompt) {
-      const info = this.restorePrompt.state || {};
-      process.stdout.write((`│ Genre: ${info.genre || 'unknown'} | Key: ${info.key || 'C'} ${info.scale || 'major'} | ${info.timeSignature || '4/4'}`).padEnd(78, ' ') + '│\n');
-      process.stdout.write((`│ Tempo: ${info.tempo || 120} BPM | Loop: ${info.loopLength || 8} bars | Swing: ${info.swing ? 'ON' : 'OFF'}`).padEnd(78, ' ') + '│\n');
-      const loopLabel = this.restorePrompt.loopName || 'last_session';
-      process.stdout.write((`│ Last Loop: ${loopLabel}`).padEnd(78, ' ') + '│\n');
-    } else {
-      process.stdout.write('│ No previous session data available.'.padEnd(78, ' ') + '│\n');
-      process.stdout.write('│'.padEnd(78, ' ') + '│\n');
-    }
-    process.stdout.write('├────────────────────────────────────────────────────────────────────────────┤\n');
-    process.stdout.write('│ Restore last session?                                                     │\n');
-    process.stdout.write('│ [Y] Yes restore  [N] Start fresh  [Esc] Start fresh                      │\n');
-    process.stdout.write('└────────────────────────────────────────────────────────────────────────────┘\n');
-  }
+    const titleContent = colorize(palette.title, ` ${title} `);
+    const titleLength = visibleLength(titleContent);
+    const fillerLength = Math.max(0, innerWidth - titleLength);
+    const leftFill = Math.floor(fillerLength / 2);
+    const rightFill = fillerLength - leftFill;
+    const header = `${colorize(palette.border, '┌')}${colorize(palette.border, '─'.repeat(leftFill))}${titleContent}${colorize(palette.border, '─'.repeat(rightFill))}${colorize(palette.border, '┐')}`;
+    panel.push(header);
 
-  renderLoadDialog() {
-    const loops = this.loopList;
-    process.stdout.write('┌─ LOAD SAVED LOOP ─────────────────────────────────────────────────────────┐\n');
-    loops.forEach((loop, index) => {
-      const pointer = index === (this.loadDialog?.index || 0) ? '>' : ' ';
-      const display = `${loop.name || loop.file} | ${loop.state?.genre} | ${loop.state?.tempo} BPM`;
-      process.stdout.write(`│ ${pointer} ${display.padEnd(70)}│\n`);
+    contentLines.forEach((line) => {
+      const content = padAnsi(line, innerWidth);
+      panel.push(`${colorize(palette.border, '│')}${content}${colorize(palette.border, '│')}`);
     });
-    if (loops.length === 0) {
-      process.stdout.write('│  No saved loops found.'.padEnd(78, ' ') + '│\n');
+
+    panel.push(`${colorize(palette.border, '└')}${colorize(palette.border, '─'.repeat(innerWidth))}${colorize(palette.border, '┘')}`);
+
+    const lines = new Array(height).fill(' '.repeat(width));
+    const startRow = Math.floor((height - panel.length) / 2);
+    for (let i = 0; i < panel.length; i += 1) {
+      const raw = panel[i];
+      const paddedLine = `${' '.repeat(leftPad)}${raw}${' '.repeat(Math.max(0, width - leftPad - panelWidth))}`;
+      lines[startRow + i] = paddedLine;
     }
-    process.stdout.write('└────────────────────────────────────────────────────────────────────────────┘\n');
-    if (this.loadDialog?.confirmDelete && loops[this.loadDialog.index]) {
-      const target = loops[this.loadDialog.index];
-      process.stdout.write(`Delete ${target.name || target.file}? [Y]es/[N]o\n`);
-    } else if (this.loadDialog?.rename) {
-      const renameText = this.loadDialog.rename.name;
-      process.stdout.write(`Rename to: [${renameText}]\n`);
-      process.stdout.write('[Enter] Confirm [Esc] Cancel\n');
+    return lines;
+  }
+
+  renderSaveOverlay(width, variant) {
+    const defaultName = this.saveDialog?.name || '';
+    const state = this.engine.getState();
+    const lines = [
+      colorize(palette.text, `Genre: ${state.genre} | Key: ${state.key} ${state.scale} | Tempo: ${state.tempo} BPM`),
+      colorize(palette.text, `Loop: ${state.loopLength} bars | Swing: ${state.swing ? 'ON' : 'OFF'}`),
+      '',
+      colorize(palette.paramLabel, 'Loop Name:'),
+      colorize(palette.paramValue, `[${defaultName || ' '} ]`),
+      '',
+      colorize(palette.muted, '[Enter] Save   [Esc] Cancel'),
+    ];
+    return lines;
+  }
+
+  renderLoadOverlay(width, variant) {
+    const lines = [];
+    if (!this.loopList.length) {
+      lines.push(colorize(palette.muted, 'No saved loops found.'));
+      lines.push(colorize(palette.muted, 'Press [Esc] to return.'));
+      return lines;
+    }
+    this.loopList.forEach((loop, index) => {
+      const pointer = index === this.loadDialog.index ? colorize(palette.paramActive, '➤ ') : '  ';
+      const name = loop.name || loop.file;
+      const info = `${loop.state?.genre || ''} | ${loop.state?.tempo || ''} BPM`;
+      const line = `${pointer}${colorize(palette.text, name)} ${colorize(palette.muted, `(${info})`)}`;
+      lines.push(line);
+    });
+    lines.push('');
+    if (this.loadDialog.confirmDelete) {
+      lines.push(colorize(palette.warning, 'Delete selected loop? [Y]es / [N]o'));
+    } else if (this.loadDialog.rename) {
+      lines.push(colorize(palette.paramLabel, 'Rename to:'));
+      lines.push(colorize(palette.paramValue, this.loadDialog.rename.name || ' '));
+      lines.push(colorize(palette.muted, '[Enter] Confirm   [Esc] Cancel'));
     } else {
-      process.stdout.write('[Enter] Load [D] Delete [N] Rename [Esc] Cancel\n');
+      lines.push(colorize(palette.muted, '[Enter] Load   [D] Delete   [N] Rename   [Esc] Cancel'));
     }
+    return lines;
+  }
+
+  renderRestoreOverlay(width, variant) {
+    const info = this.restorePrompt?.state || {};
+    const lines = [
+      colorize(palette.text, `Genre: ${info.genre || 'unknown'} | Key: ${info.key || 'C'} ${info.scale || 'major'}`),
+      colorize(palette.text, `Tempo: ${info.tempo || 120} BPM | Loop: ${info.loopLength || 8} bars`),
+      colorize(palette.text, `Last Loop: ${this.restorePrompt?.loopName || 'last_session'}`),
+      '',
+      colorize(palette.muted, 'Restore last session? [Y]es / [N]o'),
+    ];
+    return lines;
   }
 
   handleKey(key, str) {
-    if (this.mode === 'save') {
-      this.handleSaveInput(key, str);
-      return;
-    }
-    if (this.mode === 'load') {
-      this.handleLoadInput(key, str);
-      return;
-    }
-    if (this.mode === 'buffer-preview') {
-      this.handlePreviewInput(key);
-      return;
-    }
-    if (this.mode === 'buffer') {
-      this.handleBufferInput(key);
-      return;
-    }
-    if (this.mode === 'restore') {
-      this.handleRestoreInput(key);
-      return;
+    switch (this.mode) {
+      case 'save':
+        this.handleSaveInput(key, str);
+        return;
+      case 'load':
+        this.handleLoadInput(key, str);
+        return;
+      case 'buffer-preview':
+        this.handlePreviewInput(key);
+        return;
+      case 'buffer':
+        this.handleBufferInput(key);
+        return;
+      case 'restore':
+        this.handleRestoreInput(key);
+        return;
+      default:
+        break;
     }
     this.handleLiveInput(key);
   }
@@ -298,26 +575,28 @@ class AppInterface {
     }
     switch (key.name) {
       case 't':
-        if (key.shift) {
-          this.adjustTempo(-1);
-        } else {
-          this.adjustTempo(1);
-        }
-        break;
-      case 'k':
-        this.engine.setState({ key: cycle(KEYS, state.key, key.shift ? -1 : 1) });
-        break;
-      case 's':
-        this.engine.setState({ scale: cycle(SCALES, state.scale, key.shift ? -1 : 1) });
+        this.adjustTempo(key.shift ? -1 : 1);
         break;
       case 'g':
-        this.engine.setState({ genre: cycle(GENRES, state.genre, key.shift ? -1 : 1) });
+        this.engine.setState({ genre: this.cycle(GENRES, state.genre, key.shift) });
+        break;
+      case 'k':
+        this.engine.setState({ key: this.cycle(KEYS, state.key, key.shift) });
+        break;
+      case 's':
+        this.engine.setState({ scale: this.cycle(SCALES, state.scale, key.shift) });
         break;
       case 'l':
-        this.engine.setState({ loopLength: parseInt(cycle(LOOP_LENGTHS, state.loopLength, key.shift ? -1 : 1), 10) });
+        this.engine.setState({ loopLength: parseInt(this.cycle(LOOP_LENGTHS, state.loopLength, key.shift), 10) });
         break;
       case 'w':
         this.engine.setState({ swing: !state.swing });
+        break;
+      case '3':
+        this.engine.setState({ timeSignature: '3/4' });
+        break;
+      case '4':
+        this.engine.setState({ timeSignature: '4/4' });
         break;
       case 'b':
         this.mode = 'buffer';
@@ -327,15 +606,18 @@ class AppInterface {
       case 'q':
         this.stop();
         break;
-      case '3':
-        this.engine.setState({ timeSignature: '3/4' });
-        break;
-      case '4':
-        this.engine.setState({ timeSignature: '4/4' });
-        break;
       default:
         break;
     }
+  }
+
+  cycle(list, current, backwards = false) {
+    const index = list.indexOf(current);
+    if (index === -1) {
+      return list[0];
+    }
+    const delta = backwards ? -1 : 1;
+    return list[(index + delta + list.length) % list.length];
   }
 
   handleBufferInput(key) {
@@ -466,71 +748,6 @@ class AppInterface {
     this.queueRender();
   }
 
-  handleRestoreInput(key) {
-    if (!this.restorePrompt) {
-      this.beginLiveMode();
-      return;
-    }
-    if (key.name === 'y' || key.name === 'return') {
-      this.engine.setState(this.restorePrompt.state || {}, {
-        immediate: true,
-        seeds: this.restorePrompt.seeds,
-        force: true,
-      });
-      this.currentLoopName = this.restorePrompt.loopName || this.restorePrompt.state?.loadedLoop || 'last_session';
-      this.restorePrompt = null;
-      this.beginLiveMode();
-    } else if (key.name === 'n' || key.name === 'escape') {
-      this.restorePrompt = null;
-      this.beginLiveMode();
-    }
-  }
-
-  stopPreview(message) {
-    if (this.previewState?.speaker) {
-      try {
-        this.previewState.speaker.end();
-        if (this.previewState.speaker.close) {
-          this.previewState.speaker.close();
-        }
-      } catch (err) {
-        // ignore speaker shutdown errors
-      }
-    }
-    if (this.previewTimeout) {
-      clearTimeout(this.previewTimeout);
-      this.previewTimeout = null;
-    }
-    this.previewState = null;
-    this.previewing = false;
-    if (message) {
-      this.bufferMessage = message;
-    }
-  }
-
-  handlePreviewInput(key) {
-    if (!this.previewState) {
-      this.mode = 'buffer';
-      this.queueRender();
-      return;
-    }
-    const loop = this.previewState.loop;
-    if (key.name === 'space' || key.name === 'escape') {
-      this.stopPreview('Preview stopped.');
-      this.mode = 'buffer';
-      this.queueRender();
-    } else if (key.name === 'return') {
-      this.stopPreview();
-      if (loop) {
-        this.engine.setState(loop.state, { seeds: loop.seeds, force: true });
-        this.currentLoopName = `${loop.state.genre}_${Math.round(loop.duration)}s`;
-        this.bufferMessage = `Loaded loop from preview (${loop.state.genre})`;
-        this.mode = 'live';
-        this.queueRender();
-      }
-    }
-  }
-
   openLoadDialog() {
     this.mode = 'load';
     this.loopList = listLoops();
@@ -619,6 +836,71 @@ class AppInterface {
       const selected = this.loopList[this.loadDialog.index];
       if (selected) {
         this.loadDialog.rename = { name: selected.name || '' };
+        this.queueRender();
+      }
+    }
+  }
+
+  handleRestoreInput(key) {
+    if (!this.restorePrompt) {
+      this.beginLiveMode();
+      return;
+    }
+    if (key.name === 'y' || key.name === 'return') {
+      this.engine.setState(this.restorePrompt.state || {}, {
+        immediate: true,
+        seeds: this.restorePrompt.seeds,
+        force: true,
+      });
+      this.currentLoopName = this.restorePrompt.loopName || this.restorePrompt.state?.loadedLoop || 'last_session';
+      this.restorePrompt = null;
+      this.beginLiveMode();
+    } else if (key.name === 'n' || key.name === 'escape') {
+      this.restorePrompt = null;
+      this.beginLiveMode();
+    }
+  }
+
+  stopPreview(message) {
+    if (this.previewState?.speaker) {
+      try {
+        this.previewState.speaker.end();
+        if (this.previewState.speaker.close) {
+          this.previewState.speaker.close();
+        }
+      } catch (err) {
+        // ignore speaker shutdown errors
+      }
+    }
+    if (this.previewTimeout) {
+      clearTimeout(this.previewTimeout);
+      this.previewTimeout = null;
+    }
+    this.previewState = null;
+    this.previewing = false;
+    if (message) {
+      this.bufferMessage = message;
+    }
+  }
+
+  handlePreviewInput(key) {
+    if (!this.previewState) {
+      this.mode = 'buffer';
+      this.queueRender();
+      return;
+    }
+    const loop = this.previewState.loop;
+    if (key.name === 'space' || key.name === 'escape') {
+      this.stopPreview('Preview stopped.');
+      this.mode = 'buffer';
+      this.queueRender();
+    } else if (key.name === 'return') {
+      this.stopPreview();
+      if (loop) {
+        this.engine.setState(loop.state, { seeds: loop.seeds, force: true });
+        this.currentLoopName = `${loop.state.genre}_${Math.round(loop.duration)}s`;
+        this.bufferMessage = `Loaded loop from preview (${loop.state.genre})`;
+        this.mode = 'live';
         this.queueRender();
       }
     }
