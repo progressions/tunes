@@ -24,6 +24,7 @@ const MAX_BUFFER_SECONDS = 60 * 10;
 const LOOP_BUFFER_HISTORY = 24;
 const TRANSITION_FADE_SECONDS = 0.15;
 const TRANSITION_SAMPLES = Math.max(1, Math.floor(SAMPLE_RATE * TRANSITION_FADE_SECONDS));
+const MIX_SMOOTHING_ALPHA = 0.22;
 
 const DEFAULT_STATE = {
   tempo: 120,
@@ -396,6 +397,7 @@ class ChiptuneEngine extends EventEmitter {
     this.currentPlayback = null;
     this.pendingPlayback = null;
     this.transition = null;
+    this.filterState = { lastSample: 0 };
     this.ensurePattern(true);
   }
 
@@ -447,6 +449,7 @@ class ChiptuneEngine extends EventEmitter {
     this.triangle = playback.triangle;
     this.noise = playback.noise;
     this.stepSamplesTarget = playback.stepSamplesTarget;
+    this.resetFilter();
     if (!initial) {
       this.emit('pattern', {
         state: this.state,
@@ -481,11 +484,11 @@ class ChiptuneEngine extends EventEmitter {
     if (!playback) {
       return { sample: 0, wrapped: false };
     }
-    const p1 = playback.pulse1.sample();
-    const p2 = playback.pulse2.sample();
-    const tri = playback.triangle.sample();
-    const noise = playback.noise.sample();
-    const mixed = clamp(p1 + p2 + tri * 0.8 + noise * 0.5, -1, 1);
+    const p1 = playback.pulse1.sample() * 0.65;
+    const p2 = playback.pulse2.sample() * 0.55;
+    const tri = playback.triangle.sample() * 0.9;
+    const noise = playback.noise.sample() * 0.35;
+    const mixed = clamp(p1 + p2 + tri + noise, -1, 1);
     playback.samplesIntoStep += 1;
     let wrapped = false;
     if (playback.samplesIntoStep >= playback.stepSamplesTarget) {
@@ -524,6 +527,7 @@ class ChiptuneEngine extends EventEmitter {
     this.triangle = nextPlayback.triangle;
     this.noise = nextPlayback.noise;
     this.stepSamplesTarget = nextPlayback.stepSamplesTarget;
+    this.resetFilter();
     this.emit('pattern', {
       state: this.state,
       seeds: this.seeds,
@@ -567,6 +571,7 @@ class ChiptuneEngine extends EventEmitter {
       this.speaker.end();
       this.speaker = null;
     }
+    this.resetFilter();
     this.emit('stop');
   }
 
@@ -582,7 +587,8 @@ class ChiptuneEngine extends EventEmitter {
         this.finishTransition();
       }
     }
-    const sample = clamp(blended, -1, 1) * 32767;
+    const smoothed = this.applyFilter(blended);
+    const sample = clamp(smoothed, -1, 1) * 32767;
     if (current.wrapped && this.readable) {
       this.readable.captureLoop();
     }
@@ -693,6 +699,22 @@ class ChiptuneEngine extends EventEmitter {
       seeds: playback ? playback.seeds : this.seeds,
       patterns: playback ? playback.pattern : this.pattern,
     };
+  }
+
+  resetFilter() {
+    if (this.filterState) {
+      this.filterState.lastSample = 0;
+    }
+  }
+
+  applyFilter(sample) {
+    if (!this.filterState) {
+      return sample;
+    }
+    const alpha = MIX_SMOOTHING_ALPHA;
+    const output = alpha * sample + (1 - alpha) * this.filterState.lastSample;
+    this.filterState.lastSample = output;
+    return output;
   }
 }
 
